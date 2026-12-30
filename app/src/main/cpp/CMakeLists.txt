@@ -49,6 +49,7 @@ add_executable(fd_rt
 target_include_directories(fd_rt PRIVATE ${NATIVE})
 target_link_libraries(fd_rt log)
 target_compile_options(fd_rt PRIVATE -O2 -Wall)
+target_link_options(fd_rt PRIVATE -rdynamic)
 set_target_properties(fd_rt PROPERTIES
     OUTPUT_NAME fd_rt
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}

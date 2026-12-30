@@ -401,6 +401,7 @@ static void report_child(const char *root, const char *name, pid_t pid, const ch
     diag(root, line);
     append_log(root, line);
     diag_tail(root, log_name);
+    diag_tail(root, "sigsys.log");
 }
 
 int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t err_len) {
@@ -412,6 +413,9 @@ int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t 
     char diagp[1024];
     diag_path(root, diagp, sizeof(diagp));
     unlink(diagp);
+    char sigsys[1024];
+    snprintf(sigsys, sizeof(sigsys), "%s/fly/sigsys.log", root);
+    unlink(sigsys);
     char files_log[1024];
     snprintf(files_log, sizeof(files_log), "%s/../../flydroid.log", root);
     unlink(files_log);

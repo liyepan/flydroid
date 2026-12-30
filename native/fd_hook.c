@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -21,6 +22,34 @@ static char g_root[512];
 __attribute__((constructor)) static void init_root(void) {
     const char *r = getenv("FLYDROID_ROOT");
     if (r) snprintf(g_root, sizeof(g_root), "%s", r);
+    /* Linker has started. Put our SIGSYS handler back if the guest replaced it. */
+    void (*reinstall)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "fd_reinstall_sigsys");
+    if (reinstall) reinstall();
+}
+
+int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
+    static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *);
+    if (!real_sigaction) real_sigaction = dlsym(RTLD_NEXT, "sigaction");
+    if (sig == SIGSYS) {
+        if (old) real_sigaction(SIGSYS, NULL, old);
+        return 0;
+    }
+    return real_sigaction(sig, act, old);
+}
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
+    static int (*real_mask)(int, const sigset_t *, sigset_t *);
+    if (!real_mask) real_mask = dlsym(RTLD_NEXT, "sigprocmask");
+    if (set && (how == SIG_BLOCK || how == SIG_SETMASK)) {
+        sigset_t copy = *set;
+        sigdelset(&copy, SIGSYS);
+        return real_mask(how, &copy, old);
+    }
+    return real_mask(how, set, old);
+}
+
+int pthread_sigmask(int how, const sigset_t *set, sigset_t *old) {
+    return sigprocmask(how, set, old);
 }
 
 static int guest_prefix(const char *path) {

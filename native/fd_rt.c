@@ -52,6 +52,43 @@
 #define NR_umount2 39
 #define NR_chroot 51
 #define NR_reboot 142
+#define NR_write 64
+#define NR_setreuid 145
+#define NR_setregid 143
+#define NR_setresuid 147
+#define NR_setresgid 149
+#define NR_setfsuid 151
+#define NR_setfsgid 152
+#define NR_setgroups 159
+#define NR_capget 90
+#define NR_capset 91
+#define NR_prctl 167
+#define NR_unshare 97
+#define NR_setns 268
+#define NR_swapon 224
+#define NR_swapoff 225
+#define NR_sethostname 161
+#define NR_setdomainname 162
+#define NR_init_module 105
+#define NR_delete_module 106
+#define NR_keyctl 219
+#define NR_mknodat 33
+#define NR_ioprio_set 30
+#define NR_sched_setscheduler 119
+#define NR_setpriority 140
+#define NR_quotactl 60
+#define NR_acct 89
+#define NR_syslog 116
+#define NR_adjtimex 171
+#define NR_clock_settime 112
+#define NR_clock_adjtime 266
+#define NR_settimeofday 170
+#define NR_rt_sigaction 134
+#define NR_rt_sigprocmask 135
+#define NR_add_key 217
+#define NR_request_key 218
+#define NR_finit_module 273
+#define NR_bpf 280
 #elif defined(__x86_64__)
 #define NR_open 2
 #define NR_openat 257
@@ -80,6 +117,43 @@
 #define NR_umount2 166
 #define NR_chroot 161
 #define NR_reboot 169
+#define NR_write 1
+#define NR_setreuid 113
+#define NR_setregid 114
+#define NR_setresuid 117
+#define NR_setresgid 119
+#define NR_setfsuid 122
+#define NR_setfsgid 123
+#define NR_setgroups 116
+#define NR_capget 125
+#define NR_capset 126
+#define NR_prctl 157
+#define NR_unshare 272
+#define NR_setns 308
+#define NR_swapon 167
+#define NR_swapoff 168
+#define NR_sethostname 170
+#define NR_setdomainname 171
+#define NR_init_module 175
+#define NR_delete_module 176
+#define NR_keyctl 250
+#define NR_mknodat 259
+#define NR_ioprio_set 251
+#define NR_sched_setscheduler 144
+#define NR_setpriority 141
+#define NR_quotactl 179
+#define NR_acct 163
+#define NR_syslog 103
+#define NR_adjtimex 159
+#define NR_clock_settime 227
+#define NR_clock_adjtime 305
+#define NR_settimeofday 164
+#define NR_rt_sigaction 13
+#define NR_rt_sigprocmask 14
+#define NR_add_key 248
+#define NR_request_key 249
+#define NR_finit_module 313
+#define NR_bpf 321
 #else
 #error unsupported arch
 #endif
@@ -87,6 +161,17 @@
 static char g_root[512];
 static char g_rt[512];
 static uid_t g_uid = 0, g_euid = 0, g_gid = 0, g_egid = 0;
+static struct sigaction g_sigsys_act;
+static volatile int g_sigsys_reinstall;
+/* Kernel rt_sigaction layout, used only to remember a guest SIGSYS handler. */
+struct fd_ksigaction {
+    void *handler;
+    unsigned long flags;
+    void *restorer;
+    unsigned long mask;
+};
+static struct fd_ksigaction g_guest_sigsys;
+static int g_have_guest_sigsys;
 
 /* Syscalls reissued by the SIGSYS handler must come from this stub.
  * The seccomp filter allows this address range so the handler does not trap itself. */
@@ -316,9 +401,96 @@ static long dispatch(long nr, long *a) {
     case NR_mount:
     case NR_umount2:
     case NR_chroot:
+    case NR_swapon:
+    case NR_swapoff:
+    case NR_sethostname:
+    case NR_setdomainname:
+    case NR_init_module:
+    case NR_delete_module:
+    case NR_keyctl:
+    case NR_finit_module:
+    case NR_mknodat:
+    case NR_ioprio_set:
+    case NR_setpriority:
+    case NR_quotactl:
+    case NR_acct:
+    case NR_syslog:
+    case NR_adjtimex:
+    case NR_clock_settime:
+    case NR_clock_adjtime:
+    case NR_settimeofday:
+    case NR_unshare:
+    case NR_setns:
+    case NR_setgroups:
         return 0;
+    case NR_setresuid:
+        g_uid = (uid_t)a[0]; g_euid = (uid_t)a[1]; return 0;
+    case NR_setresgid:
+        g_gid = (gid_t)a[0]; g_egid = (gid_t)a[1]; return 0;
+    case NR_setreuid:
+        g_uid = (uid_t)a[0]; g_euid = (uid_t)a[1]; return 0;
+    case NR_setregid:
+        g_gid = (gid_t)a[0]; g_egid = (gid_t)a[1]; return 0;
+    case NR_setfsuid:
+    case NR_setfsgid:
+        return 0;
+    case NR_sched_setscheduler:
+        return 0;
+    case NR_capget: {
+        uint32_t *hdr = (uint32_t *)a[0];
+        uint32_t *data = (uint32_t *)a[1];
+        if (hdr && hdr[0] == 0) hdr[0] = 0x20080522u;
+        if (data) {
+            data[0] = data[1] = data[2] = 0xffffffffu;
+            data[3] = data[4] = data[5] = 0xffffffffu;
+        }
+        return 0;
+    }
+    case NR_capset:
+        return 0;
+    case NR_prctl: {
+        int op = (int)a[0];
+        if (op == PR_SET_SECUREBITS || op == PR_CAPBSET_DROP || op == PR_SET_NO_NEW_PRIVS
+            || op == PR_SET_KEEPCAPS || op == PR_CAPBSET_READ) {
+            if (op == PR_CAPBSET_READ) return 1;
+            return 0;
+        }
+        return raw6(NR_prctl, a[0], a[1], a[2], a[3], a[4], 0);
+    }
     case NR_reboot:
         _exit(0);
+    case NR_add_key:
+    case NR_request_key:
+    case NR_bpf:
+        return -EPERM;
+    case NR_rt_sigaction: {
+        int signo = (int)a[0];
+        if (signo == SIGSYS && !g_sigsys_reinstall) {
+            /* Guest linker, bionic and libsigchain must not replace our handler. */
+            if (a[1]) {
+                memcpy(&g_guest_sigsys, (const void *)a[1], sizeof(g_guest_sigsys));
+                g_have_guest_sigsys = 1;
+            }
+            if (a[2]) {
+                long sz = a[3] ? a[3] : 8;
+                raw6(NR_rt_sigaction, SIGSYS, 0, a[2], sz, 0, 0);
+            }
+            return 0;
+        }
+        return raw6(NR_rt_sigaction, a[0], a[1], a[2], a[3] ? a[3] : 8, 0, 0);
+    }
+    case NR_rt_sigprocmask: {
+        /* Keep SIGSYS unblocked. Linux sigset size is 8. */
+        unsigned long setbuf = 0;
+        const unsigned long *in = (const unsigned long *)a[1];
+        unsigned long *use = (unsigned long *)a[1];
+        if (in && ((int)a[0] == SIG_BLOCK || (int)a[0] == SIG_SETMASK)) {
+            setbuf = *in;
+            setbuf &= ~(1ul << (SIGSYS - 1));
+            use = &setbuf;
+        }
+        return raw6(NR_rt_sigprocmask, a[0], (long)use, a[2], a[3], 0, 0);
+    }
     case NR_execve: {
         const char *path = (const char *)a[0];
         char **argv = (char **)a[1];
@@ -340,14 +512,132 @@ static long dispatch(long nr, long *a) {
     }
 }
 
+static const char *syscall_name(long nr) {
+    switch (nr) {
+    case NR_setuid: return "setuid";
+    case NR_setgid: return "setgid";
+    case NR_setresuid: return "setresuid";
+    case NR_setresgid: return "setresgid";
+    case NR_setgroups: return "setgroups";
+    case NR_mount: return "mount";
+    case NR_umount2: return "umount2";
+    case NR_chroot: return "chroot";
+    case NR_reboot: return "reboot";
+    case NR_prctl: return "prctl";
+    case NR_capset: return "capset";
+    case NR_capget: return "capget";
+    case NR_unshare: return "unshare";
+    case NR_setns: return "setns";
+    case NR_rt_sigaction: return "rt_sigaction";
+    case NR_rt_sigprocmask: return "rt_sigprocmask";
+    case NR_openat: return "openat";
+    case NR_execve: return "execve";
+    case NR_setreuid: return "setreuid";
+    case NR_setregid: return "setregid";
+    case NR_setfsuid: return "setfsuid";
+    case NR_setfsgid: return "setfsgid";
+    case NR_swapon: return "swapon";
+    case NR_swapoff: return "swapoff";
+    case NR_sethostname: return "sethostname";
+    case NR_setdomainname: return "setdomainname";
+    case NR_init_module: return "init_module";
+    case NR_delete_module: return "delete_module";
+    case NR_finit_module: return "finit_module";
+    case NR_keyctl: return "keyctl";
+    case NR_add_key: return "add_key";
+    case NR_request_key: return "request_key";
+    case NR_mknodat: return "mknodat";
+    case NR_ioprio_set: return "ioprio_set";
+    case NR_sched_setscheduler: return "sched_setscheduler";
+    case NR_setpriority: return "setpriority";
+    case NR_quotactl: return "quotactl";
+    case NR_acct: return "acct";
+    case NR_syslog: return "syslog";
+    case NR_adjtimex: return "adjtimex";
+    case NR_clock_settime: return "clock_settime";
+    case NR_clock_adjtime: return "clock_adjtime";
+    case NR_settimeofday: return "settimeofday";
+    case NR_bpf: return "bpf";
+    case NR_ioctl: return "ioctl";
+    case NR_mmap: return "mmap";
+    case NR_close: return "close";
+    case NR_getuid: return "getuid";
+    case NR_geteuid: return "geteuid";
+    case NR_getgid: return "getgid";
+    case NR_getegid: return "getegid";
+    default: return "syscall";
+    }
+}
+
+static void log_sigsys(siginfo_t *info, long nr, long *a, int handled) {
+    char line[384];
+    int n = snprintf(line, sizeof(line),
+                     "SIGSYS nr=%ld name=%s arch=0x%x handled=%d args=%lx,%lx,%lx,%lx,%lx,%lx\n",
+                     nr, syscall_name(nr), info ? (unsigned)info->si_arch : 0, handled,
+                     (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2],
+                     (unsigned long)a[3], (unsigned long)a[4], (unsigned long)a[5]);
+    if (n < 0) return;
+    if (n > (int)sizeof(line)) n = (int)sizeof(line);
+    raw6(NR_write, 2, (long)line, n, 0, 0, 0);
+    char path[640];
+    snprintf(path, sizeof(path), "%s/fly/sigsys.log", g_root);
+    long fd = raw6(NR_openat, AT_FDCWD, (long)path, O_CREAT | O_APPEND | O_WRONLY, 0644, 0, 0);
+    if (fd >= 0) {
+        raw6(NR_write, fd, (long)line, n, 0, 0, 0);
+        raw6(NR_close, fd, 0, 0, 0, 0, 0);
+    }
+}
+
+static int syscall_handled(long nr) {
+    switch (nr) {
+    case NR_getuid: case NR_geteuid: case NR_getgid: case NR_getegid:
+    case NR_setuid: case NR_setgid: case NR_setreuid: case NR_setregid:
+    case NR_setresuid: case NR_setresgid: case NR_setfsuid: case NR_setfsgid:
+    case NR_setgroups: case NR_openat: case NR_faccessat: case NR_faccessat2:
+    case NR_newfstatat: case NR_statx: case NR_openat2: case NR_readlinkat:
+    case NR_mkdirat: case NR_unlinkat: case NR_symlinkat: case NR_renameat:
+    case NR_ioctl: case NR_mmap: case NR_close: case NR_mount: case NR_umount2:
+    case NR_chroot: case NR_reboot: case NR_execve: case NR_prctl:
+    case NR_capget: case NR_capset: case NR_unshare: case NR_setns:
+    case NR_swapon: case NR_swapoff: case NR_sethostname: case NR_setdomainname:
+    case NR_init_module: case NR_delete_module: case NR_finit_module:
+    case NR_keyctl: case NR_add_key: case NR_request_key: case NR_bpf:
+    case NR_mknodat:
+    case NR_ioprio_set: case NR_sched_setscheduler: case NR_setpriority:
+    case NR_quotactl: case NR_acct: case NR_syslog: case NR_adjtimex:
+    case NR_clock_settime: case NR_clock_adjtime: case NR_settimeofday:
+    case NR_rt_sigaction: case NR_rt_sigprocmask:
+#ifdef NR_open
+    case NR_open:
+#endif
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+#ifndef SYS_SECCOMP
+#define SYS_SECCOMP 1
+#endif
+
+static void chain_guest_sigsys(int sig, siginfo_t *info, void *uctx) {
+    if (!g_have_guest_sigsys || !g_guest_sigsys.handler) return;
+    if (g_guest_sigsys.handler == (void *)SIG_DFL || g_guest_sigsys.handler == (void *)SIG_IGN) return;
+    if (g_guest_sigsys.flags & SA_SIGINFO) {
+        void (*fn)(int, siginfo_t *, void *) = (void (*)(int, siginfo_t *, void *))g_guest_sigsys.handler;
+        fn(sig, info, uctx);
+    } else {
+        void (*fn)(int) = (void (*)(int))g_guest_sigsys.handler;
+        fn(sig);
+    }
+}
+
 static void on_sigsys(int sig, siginfo_t *info, void *uctx) {
-    (void)sig; (void)info;
     ucontext_t *uc = (ucontext_t *)uctx;
     long args[6];
 #if defined(__aarch64__)
     long nr = (long)uc->uc_mcontext.regs[8];
     for (int i = 0; i < 6; i++) args[i] = (long)uc->uc_mcontext.regs[i];
-    uc->uc_mcontext.regs[0] = (uint64_t)dispatch(nr, args);
 #elif defined(__x86_64__)
     long nr = (long)uc->uc_mcontext.gregs[REG_RAX];
     args[0] = uc->uc_mcontext.gregs[REG_RDI];
@@ -356,8 +646,34 @@ static void on_sigsys(int sig, siginfo_t *info, void *uctx) {
     args[3] = uc->uc_mcontext.gregs[REG_R10];
     args[4] = uc->uc_mcontext.gregs[REG_R8];
     args[5] = uc->uc_mcontext.gregs[REG_R9];
+#else
+    long nr = -1;
+    memset(args, 0, sizeof(args));
+#endif
+    if (info) nr = info->si_syscall;
+    /* Log first so a later fault still leaves the syscall identity on disk. */
+    log_sigsys(info, nr, args, syscall_handled(nr));
+    if (!info || info->si_code != SYS_SECCOMP) {
+        chain_guest_sigsys(sig, info, uctx);
+        return;
+    }
+#if defined(__aarch64__)
+    uc->uc_mcontext.regs[0] = (uint64_t)dispatch(nr, args);
+#elif defined(__x86_64__)
     uc->uc_mcontext.gregs[REG_RAX] = dispatch(nr, args);
 #endif
+}
+
+void fd_reinstall_sigsys(void) {
+    /* libc sigaction, not a raw syscall: the saved action carries the restorer.
+     * The flag lets this one install through our own rt_sigaction trap. */
+    g_sigsys_reinstall = 1;
+    sigaction(SIGSYS, &g_sigsys_act, NULL);
+    g_sigsys_reinstall = 0;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGSYS);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
 }
 
 static int install_seccomp(void) {
@@ -366,19 +682,31 @@ static int install_seccomp(void) {
     sa.sa_sigaction = on_sigsys;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     if (sigaction(SIGSYS, &sa, NULL)) return -1;
+    g_sigsys_act = sa;
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGSYS);
+    sigprocmask(SIG_UNBLOCK, &unblock, NULL);
 
     int nrs[] = {
         NR_openat, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_setuid, NR_setgid,
+        NR_setreuid, NR_setregid, NR_setresuid, NR_setresgid, NR_setfsuid, NR_setfsgid, NR_setgroups,
         NR_faccessat, NR_faccessat2, NR_newfstatat, NR_statx, NR_openat2,
         NR_readlinkat, NR_mkdirat, NR_unlinkat, NR_symlinkat, NR_renameat,
         NR_ioctl, NR_mmap, NR_close, NR_mount, NR_umount2, NR_chroot, NR_reboot, NR_execve,
+        NR_prctl, NR_capget, NR_capset, NR_unshare, NR_setns, NR_swapon, NR_swapoff,
+        NR_sethostname, NR_setdomainname, NR_init_module, NR_delete_module, NR_keyctl,
+        NR_mknodat, NR_ioprio_set, NR_sched_setscheduler, NR_setpriority, NR_quotactl,
+        NR_acct, NR_syslog, NR_adjtimex, NR_clock_settime, NR_clock_adjtime, NR_settimeofday,
+        NR_add_key, NR_request_key, NR_finit_module, NR_bpf,
+        NR_rt_sigaction, NR_rt_sigprocmask,
 #ifdef NR_open
         NR_open,
 #endif
     };
     int nn = (int)(sizeof(nrs) / sizeof(nrs[0]));
     /* filter: load nr; for each trapped nr, jeq trap; finally allow. Max insns generous. */
-    struct sock_filter filt[256];
+    struct sock_filter filt[512];
     uint64_t stub_lo = (uint64_t)(uintptr_t)fd_raw_syscall;
     uint64_t stub_hi = (uint64_t)(uintptr_t)fd_raw_syscall_end;
     int k = 0;
@@ -569,6 +897,29 @@ int main(int argc, char **argv) {
 
     if (!strcmp(argv[2], "--binderd")) return fd_binderd_main(g_root);
     if (!strcmp(argv[2], "--probe")) return run_probe(g_root);
+    if (!strcmp(argv[2], "--selftest")) {
+        if (install_seccomp()) {
+            fprintf(stderr, "selftest seccomp failed: %s\n", strerror(errno));
+            return 1;
+        }
+        if (syscall(NR_setuid, 0) != 0) { fprintf(stderr, "setuid not emulated\n"); return 1; }
+        if (syscall(NR_mount, 0, 0, 0, 0, 0) != 0) { fprintf(stderr, "mount not emulated\n"); return 1; }
+        if (syscall(NR_chroot, 0) != 0) { fprintf(stderr, "chroot not emulated\n"); return 1; }
+        if (syscall(NR_unshare, 0) != 0) { fprintf(stderr, "unshare not emulated\n"); return 1; }
+        if (syscall(NR_sethostname, 0, 0) != 0) { fprintf(stderr, "sethostname not emulated\n"); return 1; }
+        if (syscall(NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) { fprintf(stderr, "prctl not emulated\n"); return 1; }
+        struct sigaction ign;
+        memset(&ign, 0, sizeof(ign));
+        ign.sa_handler = SIG_DFL;
+        syscall(NR_rt_sigaction, SIGSYS, &ign, NULL, 8);
+        unsigned long block = 1ul << (SIGSYS - 1);
+        syscall(NR_rt_sigprocmask, SIG_BLOCK, &block, 0, 8);
+        fd_reinstall_sigsys();
+        if (syscall(NR_setgid, 0) != 0) { fprintf(stderr, "handler was replaced\n"); return 1; }
+        if (syscall(NR_swapon, 0, 0) != 0) { fprintf(stderr, "swapon not emulated\n"); return 1; }
+        fprintf(stderr, "selftest ok\n");
+        return 0;
+    }
 
     char prog[1024];
     guest_path(argv[2], prog, sizeof(prog));
