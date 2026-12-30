@@ -16,19 +16,6 @@
 #define FB_W 1080
 #define FB_H 1920
 
-static int mkdirs(const char *path) {
-    char tmp[1024];
-    snprintf(tmp, sizeof(tmp), "%s", path);
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = 0;
-            mkdir(tmp, 0755);
-            *p = '/';
-        }
-    }
-    return mkdir(tmp, 0755) && errno != EEXIST ? -1 : 0;
-}
-
 static void set_status(const char *root, const char *text) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/fly/status.txt", root);
@@ -268,10 +255,7 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
     const char *dirs[] = { "dev", "proc", "sys", "data", "data/local", "data/local/tmp", "mnt", "fly", "linkerconfig", "metadata", NULL };
     for (int i = 0; dirs[i]; i++) {
         snprintf(path, sizeof(path), "%s/%s", root, dirs[i]);
-        if (mkdirs(path)) {
-            snprintf(err, err_len, "mkdir %s failed", path);
-            return -1;
-        }
+        if (fd_mkdirs(path, err, err_len)) return -1;
     }
     snprintf(path, sizeof(path), "%s/dev/null", root);
     write_file(path, "");
@@ -300,7 +284,7 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
         symlink("/system/bin", linkp);
     }
     snprintf(path, sizeof(path), "%s/apex", root);
-    mkdirs(path);
+    if (fd_mkdirs(path, err, err_len)) return -1;
     if (activate_apex_dir(root, "system/apex", err, err_len)) return -1;
     if (activate_apex_dir(root, "system_ext/apex", err, err_len)) return -1;
     set_status(root, "guest prepared");

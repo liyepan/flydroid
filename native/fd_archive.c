@@ -343,10 +343,23 @@ static int extract_payload(int zfd, uint64_t payload_off, uint64_t payload_size,
         }
         char path[4096];
         snprintf(path, sizeof(path), "%s/%s.img", img_dir, name);
+        char done[4096];
+        snprintf(done, sizeof(done), "%s.ok", path);
+        struct stat have;
+        if (stat(path, &have) == 0 && (uint64_t)have.st_size == part_size && access(done, R_OK) == 0) {
+            free(ops);
+            continue;
+        }
+        unlink(done);
+        if (fd_mkdir_parent(path, err, err_len)) {
+            free(ops); free(man);
+            return -1;
+        }
         int out = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
         if (out < 0 || ftruncate(out, (off_t)part_size)) {
-            free(ops); free(man); close(out);
-            snprintf(err, err_len, "cannot create %s", path);
+            if (out >= 0) close(out);
+            free(ops); free(man);
+            fd_set_err(err, err_len, "create", path);
             return -1;
         }
         for (int i = 0; i < nops; i++) {
@@ -389,12 +402,14 @@ static int extract_payload(int zfd, uint64_t payload_off, uint64_t payload_size,
             size_t wr = raw_len < dst_len ? raw_len : (size_t)dst_len;
             if (pwrite_all(out, raw, wr, dst)) {
                 free(raw); free(ops); free(man); close(out);
-                snprintf(err, err_len, "write %s failed", name);
+                fd_set_err(err, err_len, "write", path);
                 return -1;
             }
             free(raw);
         }
         close(out);
+        int mark = open(done, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (mark >= 0) close(mark);
         free(ops);
     }
     free(man);
@@ -504,9 +519,11 @@ int fd_unpack_update_zip(const char *zip_path, const char *out_dir, fd_progress_
     char img_dir[4096], root[4096];
     snprintf(img_dir, sizeof(img_dir), "%s/images", out_dir);
     snprintf(root, sizeof(root), "%s/root", out_dir);
-    mkdir(out_dir, 0755);
-    mkdir(img_dir, 0755);
-    mkdir(root, 0755);
+    if (fd_mkdirs(out_dir, err, err_len) || fd_mkdirs(img_dir, err, err_len) || fd_mkdirs(root, err, err_len)) {
+        free(ents);
+        close(fd);
+        return -1;
+    }
     if (cb) cb("payload", 5, "解析 payload.bin", user);
     if (extract_payload(fd, data_off, payload->uncomp, img_dir, cb, user, err, err_len)) {
         free(ents); close(fd); return -1;
@@ -521,6 +538,7 @@ int fd_unpack_update_zip(const char *zip_path, const char *out_dir, fd_progress_
         if (!strcmp(parts[i], "system")) snprintf(dest, sizeof(dest), "%s", root);
         else snprintf(dest, sizeof(dest), "%s/%s", root, parts[i]);
         if (access(img, R_OK)) continue;
+        if (fd_mkdirs(dest, err, err_len)) return -1;
         if (cb) {
             char detail[128];
             snprintf(detail, sizeof(detail), "展开 %s", parts[i]);

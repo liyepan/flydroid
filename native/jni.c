@@ -38,7 +38,7 @@ Java_com_flydroid_app_Native_unpack(JNIEnv *env, jclass cls, jstring zip, jstrin
         jclass c = (*env)->GetObjectClass(env, cb);
         p.mid = (*env)->GetMethodID(env, c, "onProgress", "(Ljava/lang/String;ILjava/lang/String;)V");
     }
-    char err[512] = {0};
+    char err[1024] = {0};
     int rc = fd_unpack_update_zip(z, o, cb ? on_progress : NULL, &p, err, sizeof(err));
     (*env)->ReleaseStringUTFChars(env, zip, z);
     (*env)->ReleaseStringUTFChars(env, out, o);
@@ -49,7 +49,7 @@ JNIEXPORT void JNICALL
 Java_com_flydroid_app_Native_prepare(JNIEnv *env, jclass cls, jstring root) {
     (void)cls;
     const char *r = (*env)->GetStringUTFChars(env, root, NULL);
-    char err[512] = {0};
+    char err[1024] = {0};
     int rc = fd_prepare_guest(r, err, sizeof(err));
     (*env)->ReleaseStringUTFChars(env, root, r);
     if (rc) throw_io(env, err[0] ? err : "prepare failed");
@@ -60,7 +60,7 @@ Java_com_flydroid_app_Native_boot(JNIEnv *env, jclass cls, jstring root, jstring
     (void)cls;
     const char *r = (*env)->GetStringUTFChars(env, root, NULL);
     const char *rt = (*env)->GetStringUTFChars(env, runtime, NULL);
-    char err[512] = {0};
+    char err[1024] = {0};
     int rc = fd_boot_guest(r, rt, err, sizeof(err));
     (*env)->ReleaseStringUTFChars(env, root, r);
     (*env)->ReleaseStringUTFChars(env, runtime, rt);

@@ -18,6 +18,12 @@ int fd_extract_erofs(const char *image_path, const char *out_dir, char *err, siz
 int fd_extract_ext4(const char *image_path, const char *out_dir, char *err, size_t err_len);
 int fd_unsparse(const char *sparse_path, const char *raw_path, char *err, size_t err_len);
 
+void fd_set_err(char *err, size_t err_len, const char *op, const char *path);
+int fd_safe_name(const char *name);
+int fd_rm_rf(const char *path);
+int fd_mkdirs(const char *path, char *err, size_t err_len);
+int fd_mkdir_parent(const char *path, char *err, size_t err_len);
+
 int fd_prepare_guest(const char *root, char *err, size_t err_len);
 int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t err_len);
 int fd_boot_status(const char *root, char *buf, size_t buf_len);

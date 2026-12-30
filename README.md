@@ -19,7 +19,7 @@ flydroid 是一个普通 Android 应用。它在应用自己的进程空间里�
 - 官方入口：<https://www.flyme.com/firmwarelist-199.html>
 - 下载页：<https://www.flyme.com/zh/download?key=RcLggkTz>
 
-应用可以在线下载，也可以导入本地 `update.zip`。仓库和 APK 都不包含魅族固件，也不包含任何签名密钥。
+应用会打开官方固件列表，也可以通过系统文件选择器导入本地 `update.zip`。展开结果写在应用私有目录，失败后可以再次导入。仓库和 APK 都不包含魅族固件，也不包含任何签名密钥。
 
 这台固件的 OTA 是 A/B `payload.bin`，没有单独的 `super.img`。启动需要的分区是 `system`、`system_ext`、`product`、`vendor`、`odm`。当前样本里 `odm` 是 EROFS。
 

@@ -86,19 +86,22 @@ static int extent_read(ext4_fs *fs, const uint8_t *inode, uint8_t *out, uint64_t
     return extent_node(fs, inode + 40, out, size, 3);
 }
 
-static int ensure_dir(const char *path) {
-    struct stat st;
-    if (lstat(path, &st) == 0) {
-        if (S_ISLNK(st.st_mode) && unlink(path)) return -1;
-        else if (S_ISDIR(st.st_mode)) return 0;
-    }
-    return mkdir(path, 0755) && errno != EEXIST ? -1 : 0;
-}
-
 static int extract_ino(ext4_fs *fs, uint32_t ino, const char *path, char *err, size_t err_len);
 
+static int place_node(const char *path, char *err, size_t err_len) {
+    if (fd_mkdir_parent(path, err, err_len)) return -1;
+    struct stat st;
+    if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (fd_rm_rf(path)) {
+            fd_set_err(err, err_len, "replace", path);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int extract_dir(ext4_fs *fs, uint32_t ino, const char *path, char *err, size_t err_len) {
-    if (ensure_dir(path)) { snprintf(err, err_len, "mkdir %s", path); return -1; }
+    if (fd_mkdirs(path, err, err_len)) return -1;
     uint8_t inode[256];
     if (read_inode(fs, ino, inode)) return -1;
     uint64_t size = rd32(inode + 4) | ((uint64_t)rd32(inode + 108) << 32);
@@ -121,8 +124,17 @@ static int extract_dir(ext4_fs *fs, uint32_t ino, const char *path, char *err, s
             if (nlen < sizeof(name)) {
                 memcpy(name, data + pos + 8, nlen);
                 name[nlen] = 0;
+                if (!fd_safe_name(name)) {
+                    free(data);
+                    snprintf(err, err_len, "unsafe path %s/%s", path, name);
+                    return -1;
+                }
                 char child_path[4096];
-                snprintf(child_path, sizeof(child_path), "%s/%s", path, name);
+                if (snprintf(child_path, sizeof(child_path), "%s/%s", path, name) >= (int)sizeof(child_path)) {
+                    free(data);
+                    snprintf(err, err_len, "path too long under %s", path);
+                    return -1;
+                }
                 if (extract_ino(fs, child, child_path, err, err_len)) { free(data); return -1; }
             }
         }
@@ -152,9 +164,10 @@ static int extract_ino(ext4_fs *fs, uint32_t ino, const char *path, char *err, s
             free(data);
         }
         target[size] = 0;
+        if (place_node(path, err, err_len)) return -1;
         unlink(path);
-        if (symlink(target, path) && errno != EEXIST) {
-            snprintf(err, err_len, "symlink %s", path);
+        if (symlink(target, path)) {
+            fd_set_err(err, err_len, "symlink", path);
             return -1;
         }
         return 0;
@@ -167,14 +180,21 @@ static int extract_ino(ext4_fs *fs, uint32_t ino, const char *path, char *err, s
         snprintf(err, err_len, "ext4 file %s", path);
         return -1;
     }
+    if (place_node(path, err, err_len)) { free(data); return -1; }
     unlink(path);
     int out = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (out < 0) { free(data); snprintf(err, err_len, "create %s", path); return -1; }
+    if (out < 0) { free(data); fd_set_err(err, err_len, "create", path); return -1; }
     size_t left = (size_t)size;
     uint8_t *p = data;
     while (left) {
         ssize_t w = write(out, p, left);
-        if (w < 0) { if (errno == EINTR) continue; close(out); free(data); return -1; }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            fd_set_err(err, err_len, "write", path);
+            close(out);
+            free(data);
+            return -1;
+        }
         p += w; left -= (size_t)w;
     }
     close(out);

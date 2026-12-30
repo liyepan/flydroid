@@ -12,6 +12,7 @@ add_library(flydroid SHARED
     ${NATIVE}/fd_erofs.c
     ${NATIVE}/fd_ext4.c
     ${NATIVE}/fd_lz4.c
+    ${NATIVE}/fd_fs.c
     ${NATIVE}/fd_boot.c
     ${XZ}/linux/lib/xz/xz_crc32.c
     ${XZ}/linux/lib/xz/xz_dec_stream.c

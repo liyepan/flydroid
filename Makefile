@@ -10,8 +10,8 @@ BZSRC := $(BZ)/bzlib.c $(BZ)/decompress.c $(BZ)/huffman.c $(BZ)/crctable.c $(BZ)
 .PHONY: all clean
 all: fd_host fd_rt
 
-fd_host: tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c
-	$(CC) $(CFLAGS) -pthread -o $@ tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c $(XZSRC) $(BZSRC) -lz
+fd_host: tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_fs.c
+	$(CC) $(CFLAGS) -pthread -o $@ tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_fs.c $(XZSRC) $(BZSRC) -lz
 
 fd_rt: native/fd_rt.c native/fd_binder.c
 	$(CC) $(CFLAGS) -pthread -o $@ native/fd_rt.c native/fd_binder.c

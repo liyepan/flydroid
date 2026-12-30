@@ -48,34 +48,16 @@ static int pread_all(int fd, void *buf, size_t n, uint64_t off) {
     return 0;
 }
 
-static int ensure_dir(const char *path) {
+static int place_node(const char *path, char *err, size_t err_len) {
+    if (fd_mkdir_parent(path, err, err_len)) return -1;
     struct stat st;
-    if (lstat(path, &st) == 0) {
-        if (S_ISLNK(st.st_mode)) {
-            if (unlink(path)) return -1;
-        } else if (S_ISDIR(st.st_mode)) {
-            return 0;
-        } else {
+    if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        if (fd_rm_rf(path)) {
+            fd_set_err(err, err_len, "replace", path);
             return -1;
         }
     }
-    if (mkdir(path, 0755) && errno != EEXIST) return -1;
     return 0;
-}
-
-static int mkdirs(const char *path) {
-    char tmp[4096];
-    size_t n = strlen(path);
-    if (n == 0 || n >= sizeof(tmp)) return -1;
-    memcpy(tmp, path, n + 1);
-    for (size_t i = 1; i < n; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = 0;
-            if (ensure_dir(tmp)) return -1;
-            tmp[i] = '/';
-        }
-    }
-    return ensure_dir(tmp);
 }
 
 typedef struct {
@@ -320,19 +302,23 @@ static int extract_node(erofs_fs *fs, uint64_t nid, const char *path, uint8_t ft
             snprintf(err, err_len, "symlink %s failed", path);
             return -1;
         }
+        if (place_node(path, err, err_len)) {
+            free(data);
+            return -1;
+        }
         unlink(path);
         char *target = malloc((size_t)ino.size + 1);
         if (!target) {
             free(data);
-            snprintf(err, err_len, "symlink %s: oom", path);
+            snprintf(err, err_len, "symlink %s: out of memory", path);
             return -1;
         }
         memcpy(target, data, (size_t)ino.size);
         target[ino.size] = 0;
         free(data);
         data = NULL;
-        if (symlink(target, path) && errno != EEXIST) {
-            snprintf(err, err_len, "symlink %s: %s", path, strerror(errno));
+        if (symlink(target, path)) {
+            fd_set_err(err, err_len, "symlink", path);
             free(target);
             return -1;
         }
@@ -345,11 +331,15 @@ static int extract_node(erofs_fs *fs, uint64_t nid, const char *path, uint8_t ft
             snprintf(err, err_len, "file %s nid %llu layout %u failed", path, (unsigned long long)nid, ino.layout);
             return -1;
         }
+        if (place_node(path, err, err_len)) {
+            free(data);
+            return -1;
+        }
         unlink(path);
         int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
         if (fd < 0) {
             free(data);
-            snprintf(err, err_len, "create %s: %s", path, strerror(errno));
+            fd_set_err(err, err_len, "create", path);
             return -1;
         }
         size_t left = (size_t)ino.size;
@@ -358,9 +348,9 @@ static int extract_node(erofs_fs *fs, uint64_t nid, const char *path, uint8_t ft
             ssize_t w = write(fd, p, left);
             if (w < 0) {
                 if (errno == EINTR) continue;
+                fd_set_err(err, err_len, "write", path);
                 close(fd);
                 free(data);
-                snprintf(err, err_len, "write %s failed", path);
                 return -1;
             }
             p += w;
@@ -374,10 +364,7 @@ static int extract_node(erofs_fs *fs, uint64_t nid, const char *path, uint8_t ft
 }
 
 static int extract_dir(erofs_fs *fs, uint64_t nid, const char *path, char *err, size_t err_len) {
-    if (mkdirs(path)) {
-        snprintf(err, err_len, "mkdir %s failed", path);
-        return -1;
-    }
+    if (fd_mkdirs(path, err, err_len)) return -1;
     erofs_inode ino;
     if (load_inode(fs, nid, &ino)) return -1;
     uint8_t *data = NULL;
@@ -410,6 +397,11 @@ static int extract_dir(erofs_fs *fs, uint64_t nid, const char *path, char *err, 
             memcpy(name, blk + nameoff, namelen);
             name[namelen] = 0;
             if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+            if (!fd_safe_name(name)) {
+                free(data);
+                snprintf(err, err_len, "unsafe path %s/%s", path, name);
+                return -1;
+            }
             char child[4096];
             if (snprintf(child, sizeof(child), "%s/%s", path, name) >= (int)sizeof(child)) {
                 free(data);
