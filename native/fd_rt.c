@@ -42,6 +42,11 @@
 #define NR_readlinkat 78
 #define NR_mkdirat 34
 #define NR_unlinkat 35
+#define NR_renameat 38
+#define NR_symlinkat 36
+#define NR_faccessat2 439
+#define NR_statx 291
+#define NR_openat2 437
 #define NR_mount 40
 #define NR_umount2 39
 #define NR_chroot 51
@@ -65,6 +70,11 @@
 #define NR_readlinkat 267
 #define NR_mkdirat 258
 #define NR_unlinkat 263
+#define NR_renameat 264
+#define NR_symlinkat 266
+#define NR_faccessat2 439
+#define NR_statx 332
+#define NR_openat2 437
 #define NR_mount 165
 #define NR_umount2 166
 #define NR_chroot 161
@@ -244,9 +254,21 @@ static long dispatch(long nr, long *a) {
     case NR_faccessat:
         guest_path((const char *)a[1], real, sizeof(real));
         return raw6(NR_faccessat, a[0], (long)real, a[2], a[3], 0, 0);
+    case NR_faccessat2:
+        guest_path((const char *)a[1], real, sizeof(real));
+        return raw6(NR_faccessat2, a[0], (long)real, a[2], a[3], 0, 0);
     case NR_newfstatat:
         guest_path((const char *)a[1], real, sizeof(real));
         return raw6(NR_newfstatat, a[0], (long)real, a[2], a[3], 0, 0);
+    case NR_statx:
+        guest_path((const char *)a[1], real, sizeof(real));
+        return raw6(NR_statx, a[0], (long)real, a[2], a[3], a[4], 0);
+    case NR_openat2: {
+        const uint64_t *how = (const uint64_t *)a[2];
+        int flags = how ? (int)how[0] : 0;
+        int mode = how ? (int)how[1] : 0;
+        return handle_open_path((int)a[0], (const char *)a[1], flags, mode);
+    }
     case NR_readlinkat:
         guest_path((const char *)a[1], real, sizeof(real));
         return raw6(NR_readlinkat, a[0], (long)real, a[2], a[3], 0, 0);
@@ -256,6 +278,17 @@ static long dispatch(long nr, long *a) {
     case NR_unlinkat:
         guest_path((const char *)a[1], real, sizeof(real));
         return raw6(NR_unlinkat, a[0], (long)real, a[2], 0, 0, 0);
+    case NR_symlinkat: {
+        char link[1024];
+        guest_path((const char *)a[2], link, sizeof(link));
+        return raw6(NR_symlinkat, a[0], a[1], (long)link, 0, 0, 0);
+    }
+    case NR_renameat: {
+        char from[1024], to[1024];
+        guest_path((const char *)a[1], from, sizeof(from));
+        guest_path((const char *)a[3], to, sizeof(to));
+        return raw6(NR_renameat, a[0], (long)from, a[2], (long)to, 0, 0);
+    }
     case NR_ioctl:
         if (fd_binder_is_fd((int)a[0])) return fd_binder_ioctl((int)a[0], (unsigned long)a[1], (unsigned long)a[2]);
         return raw6(NR_ioctl, a[0], a[1], a[2], 0, 0, 0);
@@ -329,7 +362,8 @@ static int install_seccomp(void) {
 
     int nrs[] = {
         NR_openat, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_setuid, NR_setgid,
-        NR_faccessat, NR_newfstatat, NR_readlinkat, NR_mkdirat, NR_unlinkat,
+        NR_faccessat, NR_faccessat2, NR_newfstatat, NR_statx, NR_openat2,
+        NR_readlinkat, NR_mkdirat, NR_unlinkat, NR_symlinkat, NR_renameat,
         NR_ioctl, NR_mmap, NR_close, NR_mount, NR_umount2, NR_chroot, NR_reboot, NR_execve,
 #ifdef NR_open
         NR_open,
@@ -337,7 +371,7 @@ static int install_seccomp(void) {
     };
     int nn = (int)(sizeof(nrs) / sizeof(nrs[0]));
     /* filter: load nr; for each trapped nr, jeq trap; finally allow. Max insns generous. */
-    struct sock_filter filt[128];
+    struct sock_filter filt[256];
     uint64_t stub_lo = (uint64_t)(uintptr_t)fd_raw_syscall;
     uint64_t stub_hi = (uint64_t)(uintptr_t)fd_raw_syscall_end;
     int k = 0;

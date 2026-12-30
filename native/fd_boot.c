@@ -199,7 +199,7 @@ static int extract_stored_payload(const char *apex, const char *out_img) {
         off_t data = off + 30 + nlen + elen;
         if (!strcmp(name, "apex_payload.img")) {
             if (method != 0) { close(fd); return -1; }
-            int out = open(out_img, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+            int out = fd_open_sb(out_img, O_CREAT | O_TRUNC | O_WRONLY, 0644);
             if (out < 0) { close(fd); return -1; }
             uint8_t *buf = malloc(comp ? comp : 1);
             if (!buf || pread(fd, buf, comp, data) != (ssize_t)comp || write(out, buf, comp) != (ssize_t)comp) {
@@ -240,7 +240,7 @@ static int activate_apex_dir(const char *root, const char *dir, char *err, size_
         int rc = -1;
         if (got > 1082 && sb[1080] == 0x53 && sb[1081] == 0xef) rc = fd_extract_ext4(img, dest, err, err_len);
         else rc = fd_extract_erofs(img, dest, err, err_len);
-        unlink(img);
+        fd_unlink_sb(img);
         if (rc) {
             closedir(d);
             return -1;
@@ -251,11 +251,12 @@ static int activate_apex_dir(const char *root, const char *dir, char *err, size_
 }
 
 int fd_prepare_guest(const char *root, char *err, size_t err_len) {
+    if (fd_sandbox_begin(root, err, err_len)) return -1;
     char path[1024];
     const char *dirs[] = { "dev", "proc", "sys", "data", "data/local", "data/local/tmp", "mnt", "fly", "linkerconfig", "metadata", NULL };
     for (int i = 0; dirs[i]; i++) {
         snprintf(path, sizeof(path), "%s/%s", root, dirs[i]);
-        if (fd_mkdirs(path, err, err_len)) return -1;
+        if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
     }
     snprintf(path, sizeof(path), "%s/dev/null", root);
     write_file(path, "");
@@ -280,15 +281,15 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
     if (access(path, R_OK) == 0) {
         char linkp[1024];
         snprintf(linkp, sizeof(linkp), "%s/bin", root);
-        unlink(linkp);
-        symlink("/system/bin", linkp);
+        if (fd_symlink_sb("/system/bin", linkp, err, err_len)) { fd_sandbox_end(); return -1; }
     }
     snprintf(path, sizeof(path), "%s/apex", root);
-    if (fd_mkdirs(path, err, err_len)) return -1;
-    if (activate_apex_dir(root, "system/apex", err, err_len)) return -1;
-    if (activate_apex_dir(root, "system_ext/apex", err, err_len)) return -1;
+    if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
+    if (activate_apex_dir(root, "system/apex", err, err_len)) { fd_sandbox_end(); return -1; }
+    if (activate_apex_dir(root, "system_ext/apex", err, err_len)) { fd_sandbox_end(); return -1; }
     set_status(root, "guest prepared");
     paint_status(root);
+    fd_sandbox_end();
     return 0;
 }
 

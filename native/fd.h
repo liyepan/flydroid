@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,6 +24,13 @@ int fd_safe_name(const char *name);
 int fd_rm_rf(const char *path);
 int fd_mkdirs(const char *path, char *err, size_t err_len);
 int fd_mkdir_parent(const char *path, char *err, size_t err_len);
+int fd_sandbox_begin(const char *files_dir, char *err, size_t err_len);
+void fd_sandbox_end(void);
+int fd_sandbox_active(void);
+int fd_lstat_sb(const char *path, struct stat *st);
+int fd_unlink_sb(const char *path);
+int fd_symlink_sb(const char *target, const char *linkpath, char *err, size_t err_len);
+int fd_open_sb(const char *path, int flags, int mode);
 
 int fd_prepare_guest(const char *root, char *err, size_t err_len);
 int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t err_len);

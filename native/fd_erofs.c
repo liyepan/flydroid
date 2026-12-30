@@ -51,7 +51,7 @@ static int pread_all(int fd, void *buf, size_t n, uint64_t off) {
 static int place_node(const char *path, char *err, size_t err_len) {
     if (fd_mkdir_parent(path, err, err_len)) return -1;
     struct stat st;
-    if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+    if (fd_lstat_sb(path, &st) == 0 && S_ISDIR(st.st_mode)) {
         if (fd_rm_rf(path)) {
             fd_set_err(err, err_len, "replace", path);
             return -1;
@@ -306,7 +306,6 @@ static int extract_node(erofs_fs *fs, uint64_t nid, const char *path, uint8_t ft
             free(data);
             return -1;
         }
-        unlink(path);
         char *target = malloc((size_t)ino.size + 1);
         if (!target) {
             free(data);
@@ -317,8 +316,7 @@ static int extract_node(erofs_fs *fs, uint64_t nid, const char *path, uint8_t ft
         target[ino.size] = 0;
         free(data);
         data = NULL;
-        if (symlink(target, path)) {
-            fd_set_err(err, err_len, "symlink", path);
+        if (fd_symlink_sb(target, path, err, err_len)) {
             free(target);
             return -1;
         }
@@ -335,8 +333,7 @@ static int extract_node(erofs_fs *fs, uint64_t nid, const char *path, uint8_t ft
             free(data);
             return -1;
         }
-        unlink(path);
-        int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        int fd = fd_open_sb(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
         if (fd < 0) {
             free(data);
             fd_set_err(err, err_len, "create", path);

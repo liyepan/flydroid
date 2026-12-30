@@ -345,17 +345,17 @@ static int extract_payload(int zfd, uint64_t payload_off, uint64_t payload_size,
         snprintf(path, sizeof(path), "%s/%s.img", img_dir, name);
         char done[4096];
         snprintf(done, sizeof(done), "%s.ok", path);
-        struct stat have;
-        if (stat(path, &have) == 0 && (uint64_t)have.st_size == part_size && access(done, R_OK) == 0) {
+        struct stat have, done_st;
+        if (fd_lstat_sb(path, &have) == 0 && (uint64_t)have.st_size == part_size && fd_lstat_sb(done, &done_st) == 0) {
             free(ops);
             continue;
         }
-        unlink(done);
+        fd_unlink_sb(done);
         if (fd_mkdir_parent(path, err, err_len)) {
             free(ops); free(man);
             return -1;
         }
-        int out = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+        int out = fd_open_sb(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
         if (out < 0 || ftruncate(out, (off_t)part_size)) {
             if (out >= 0) close(out);
             free(ops); free(man);
@@ -408,7 +408,7 @@ static int extract_payload(int zfd, uint64_t payload_off, uint64_t payload_size,
             free(raw);
         }
         close(out);
-        int mark = open(done, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        int mark = fd_open_sb(done, O_CREAT | O_TRUNC | O_WRONLY, 0644);
         if (mark >= 0) close(mark);
         free(ops);
     }
@@ -428,7 +428,7 @@ int fd_unsparse(const char *sparse_path, const char *raw_path, char *err, size_t
     uint32_t blk = rd32(hdr + 12);
     uint32_t chunks = rd32(hdr + 20);
     uint64_t out_blocks = rd32(hdr + 16);
-    int out = open(raw_path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    int out = fd_open_sb(raw_path, O_CREAT | O_TRUNC | O_RDWR, 0644);
     if (out < 0 || ftruncate(out, (off_t)(out_blocks * blk))) {
         close(in); close(out); snprintf(err, err_len, "sparse output failed"); return -1;
     }
@@ -516,17 +516,33 @@ int fd_unpack_update_zip(const char *zip_path, const char *out_dir, fd_progress_
     if (zip_data_offset(fd, payload, &data_off)) {
         free(ents); close(fd); snprintf(err, err_len, "payload local header bad"); return -1;
     }
-    char img_dir[4096], root[4096];
+    char img_dir[4096], root[4096], files_dir[4096];
     snprintf(img_dir, sizeof(img_dir), "%s/images", out_dir);
     snprintf(root, sizeof(root), "%s/root", out_dir);
+    snprintf(files_dir, sizeof(files_dir), "%s", out_dir);
+    char *slash = strrchr(files_dir, '/');
+    if (!slash || slash == files_dir) {
+        free(ents);
+        close(fd);
+        snprintf(err, err_len, "output directory has no parent");
+        return -1;
+    }
+    *slash = 0;
+    /* files_dir is the app files directory. Open it once; never walk above it. */
+    if (fd_sandbox_begin(files_dir, err, err_len)) {
+        free(ents);
+        close(fd);
+        return -1;
+    }
     if (fd_mkdirs(out_dir, err, err_len) || fd_mkdirs(img_dir, err, err_len) || fd_mkdirs(root, err, err_len)) {
+        fd_sandbox_end();
         free(ents);
         close(fd);
         return -1;
     }
     if (cb) cb("payload", 5, "解析 payload.bin", user);
     if (extract_payload(fd, data_off, payload->uncomp, img_dir, cb, user, err, err_len)) {
-        free(ents); close(fd); return -1;
+        free(ents); close(fd); fd_sandbox_end(); return -1;
     }
     free(ents);
     close(fd);
@@ -537,15 +553,17 @@ int fd_unpack_update_zip(const char *zip_path, const char *out_dir, fd_progress_
         /* Flyme system is system-as-root: the image root is the guest /. */
         if (!strcmp(parts[i], "system")) snprintf(dest, sizeof(dest), "%s", root);
         else snprintf(dest, sizeof(dest), "%s/%s", root, parts[i]);
-        if (access(img, R_OK)) continue;
-        if (fd_mkdirs(dest, err, err_len)) return -1;
+        struct stat img_st;
+        if (fd_lstat_sb(img, &img_st)) continue;
+        if (fd_mkdirs(dest, err, err_len)) { fd_sandbox_end(); return -1; }
         if (cb) {
             char detail[128];
             snprintf(detail, sizeof(detail), "展开 %s", parts[i]);
             cb("extract", 55 + i * 8, detail, user);
         }
-        if (extract_image(img, dest, err, err_len)) return -1;
+        if (extract_image(img, dest, err, err_len)) { fd_sandbox_end(); return -1; }
     }
+    fd_sandbox_end();
     if (cb) cb("extract", 100, "分区已展开", user);
     return 0;
 }

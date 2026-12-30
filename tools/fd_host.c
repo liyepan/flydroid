@@ -24,10 +24,21 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(argv[1], "erofs") && argc == 4) {
+        char files[4096];
+        snprintf(files, sizeof(files), "%s", argv[3]);
+        char *slash = strrchr(files, '/');
+        if (!slash || slash == files) { fprintf(stderr, "output needs a parent directory\n"); return 2; }
+        *slash = 0;
+        if (fd_sandbox_begin(files, err, sizeof(err)) || fd_mkdirs(argv[3], err, sizeof(err))) {
+            fprintf(stderr, "sandbox: %s\n", err);
+            return 1;
+        }
         if (fd_extract_erofs(argv[2], argv[3], err, sizeof(err))) {
+            fd_sandbox_end();
             fprintf(stderr, "erofs failed: %s\n", err);
             return 1;
         }
+        fd_sandbox_end();
         return 0;
     }
     if (!strcmp(argv[1], "boot") && argc == 4) {

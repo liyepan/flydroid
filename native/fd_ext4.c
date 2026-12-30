@@ -91,7 +91,7 @@ static int extract_ino(ext4_fs *fs, uint32_t ino, const char *path, char *err, s
 static int place_node(const char *path, char *err, size_t err_len) {
     if (fd_mkdir_parent(path, err, err_len)) return -1;
     struct stat st;
-    if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+    if (fd_lstat_sb(path, &st) == 0 && S_ISDIR(st.st_mode)) {
         if (fd_rm_rf(path)) {
             fd_set_err(err, err_len, "replace", path);
             return -1;
@@ -165,11 +165,7 @@ static int extract_ino(ext4_fs *fs, uint32_t ino, const char *path, char *err, s
         }
         target[size] = 0;
         if (place_node(path, err, err_len)) return -1;
-        unlink(path);
-        if (symlink(target, path)) {
-            fd_set_err(err, err_len, "symlink", path);
-            return -1;
-        }
+        if (fd_symlink_sb(target, path, err, err_len)) return -1;
         return 0;
     }
     if ((mode & 0170000) != 0100000) return 0;
@@ -181,8 +177,7 @@ static int extract_ino(ext4_fs *fs, uint32_t ino, const char *path, char *err, s
         return -1;
     }
     if (place_node(path, err, err_len)) { free(data); return -1; }
-    unlink(path);
-    int out = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    int out = fd_open_sb(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (out < 0) { free(data); fd_set_err(err, err_len, "create", path); return -1; }
     size_t left = (size_t)size;
     uint8_t *p = data;

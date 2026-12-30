@@ -7,8 +7,12 @@ CFLAGS := -O2 -Wall -I$(ROOT)/native -I$(XZ)/userspace -I$(XZ)/linux/include/lin
 XZSRC := $(XZ)/linux/lib/xz/xz_crc32.c $(XZ)/linux/lib/xz/xz_dec_stream.c $(XZ)/linux/lib/xz/xz_dec_lzma2.c
 BZSRC := $(BZ)/bzlib.c $(BZ)/decompress.c $(BZ)/huffman.c $(BZ)/crctable.c $(BZ)/randtable.c $(BZ)/compress_stub.c
 
-.PHONY: all clean
+.PHONY: all clean test
 all: fd_host fd_rt
+
+test: fd_host
+	$(CC) $(CFLAGS) -o /tmp/test_sandbox tools/test_sandbox.c native/fd_fs.c
+	/tmp/test_sandbox
 
 fd_host: tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_fs.c
 	$(CC) $(CFLAGS) -pthread -o $@ tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_fs.c $(XZSRC) $(BZSRC) -lz
