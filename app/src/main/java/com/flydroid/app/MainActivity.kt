@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Settings
+import androidx.core.content.FileProvider
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -254,7 +255,19 @@ private fun FlydroidApp() {
                                 Native.prepare(root.absolutePath)
                                 val runtime = File(context.applicationInfo.nativeLibraryDir, "libfd_rt.so")
                                 Native.boot(root.absolutePath, runtime.absolutePath)
-                                note(Native.status(root.absolutePath))
+                                val diag = Native.status(root.absolutePath)
+                                note(diag)
+                                val logFile = File(context.filesDir, "flydroid.log")
+                                logFile.appendText(diag + "\n")
+                                try {
+                                    val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "80"))
+                                    val text = proc.inputStream.bufferedReader().readText()
+                                    val avc = text.lineSequence().filter { it.contains("avc:") || it.contains("denied") }.take(40).joinToString("\n")
+                                    note(if (avc.isBlank()) "SELinux denials: none visible to the app" else "SELinux denials:\n$avc")
+                                    logFile.appendText(avc + "\n")
+                                } catch (e: Exception) {
+                                    note("SELinux log unavailable: ${e.message}")
+                                }
                                 main.post { guest = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888) }
                             } catch (e: Exception) {
                                 note("启动失败：${e.message}")
@@ -266,6 +279,20 @@ private fun FlydroidApp() {
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !busy && state == FwState.Ready,
                 ) { Text("启动访客系统") }
+                OutlinedButton(
+                    onClick = {
+                        val logFile = File(context.filesDir, "flydroid.log")
+                        if (!logFile.exists()) logFile.writeText(log.joinToString("\n"))
+                        val uri = FileProvider.getUriForFile(context, context.packageName + ".files", logFile)
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(send, "导出日志"))
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("导出日志") }
 
                 guest?.let { bmp ->
                     Image(

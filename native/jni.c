@@ -71,7 +71,7 @@ JNIEXPORT jstring JNICALL
 Java_com_flydroid_app_Native_status(JNIEnv *env, jclass cls, jstring root) {
     (void)cls;
     const char *r = (*env)->GetStringUTFChars(env, root, NULL);
-    char buf[2048];
+    char buf[16384];
     fd_boot_status(r, buf, sizeof(buf));
     (*env)->ReleaseStringUTFChars(env, root, r);
     return (*env)->NewStringUTF(env, buf);

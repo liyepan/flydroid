@@ -34,6 +34,14 @@ target_include_directories(flydroid PRIVATE
 target_link_libraries(flydroid z log)
 target_compile_options(flydroid PRIVATE -O2 -Wall)
 
+add_library(fd_hook SHARED
+    ${NATIVE}/fd_hook.c
+    ${NATIVE}/fd_binder.c
+)
+target_include_directories(fd_hook PRIVATE ${NATIVE})
+target_link_libraries(fd_hook dl)
+target_compile_options(fd_hook PRIVATE -O2 -Wall)
+
 add_executable(fd_rt
     ${NATIVE}/fd_rt.c
     ${NATIVE}/fd_binder.c

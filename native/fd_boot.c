@@ -275,6 +275,15 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
         "namespace.default.search.paths += /odm/${LIB}\n"
         "namespace.default.asan.search.paths = /data/asan/system/${LIB}\n"
         "namespace.default.links = default\n"
+        "namespace.default.permitted.paths = /system/${LIB}\n"
+        "namespace.default.permitted.paths += /system_ext/${LIB}\n"
+        "namespace.default.permitted.paths += /product/${LIB}\n"
+        "namespace.default.permitted.paths += /vendor/${LIB}\n"
+        "namespace.default.permitted.paths += /odm/${LIB}\n"
+        "namespace.default.permitted.paths += /apex/com.android.runtime/${LIB}\n"
+        "namespace.default.permitted.paths += /apex/com.android.runtime/${LIB}/bionic\n"
+        "namespace.default.search.paths += /apex/com.android.runtime/${LIB}\n"
+        "namespace.default.search.paths += /apex/com.android.runtime/${LIB}/bionic\n"
         "namespace.default.link.default.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so\n");
     /* system-as-root style links expected by Android init */
     snprintf(path, sizeof(path), "%s/system/bin", root);
@@ -283,6 +292,12 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
         snprintf(linkp, sizeof(linkp), "%s/bin", root);
         if (fd_symlink_sb("/system/bin", linkp, err, err_len)) { fd_sandbox_end(); return -1; }
     }
+    snprintf(path, sizeof(path), "%s/dev/__properties__", root);
+    if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
+    snprintf(path, sizeof(path), "%s/dev/__properties__/property_info", root);
+    write_file(path, "");
+    snprintf(path, sizeof(path), "%s/dev/socket", root);
+    if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
     snprintf(path, sizeof(path), "%s/apex", root);
     if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
     if (activate_apex_dir(root, "system/apex", err, err_len)) { fd_sandbox_end(); return -1; }
@@ -291,6 +306,59 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
     paint_status(root);
     fd_sandbox_end();
     return 0;
+}
+
+static void diag_path(const char *root, char *out, size_t n) {
+    snprintf(out, n, "%s/fly/diag.log", root);
+}
+
+static void diag(const char *root, const char *text) {
+    char path[1024];
+    diag_path(root, path, sizeof(path));
+    int fd = open(path, O_CREAT | O_APPEND | O_WRONLY, 0644);
+    if (fd >= 0) {
+        dprintf(fd, "%s\n", text);
+        close(fd);
+    }
+    /* filesDir is two levels above guest/root. */
+    char files_log[1024];
+    snprintf(files_log, sizeof(files_log), "%s/../../flydroid.log", root);
+    fd = open(files_log, O_CREAT | O_APPEND | O_WRONLY, 0644);
+    if (fd >= 0) {
+        dprintf(fd, "%s\n", text);
+        close(fd);
+    }
+}
+
+static void diag_tail(const char *root, const char *log_name) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/fly/%s", root, log_name);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        diag(root, "  (no process log)");
+        return;
+    }
+    char *lines[50];
+    memset(lines, 0, sizeof(lines));
+    int n = 0;
+    char buf[512];
+    while (fgets(buf, sizeof(buf), f)) {
+        free(lines[n % 50]);
+        lines[n % 50] = strdup(buf);
+        n++;
+    }
+    fclose(f);
+    int start = n > 50 ? n - 50 : 0;
+    for (int i = start; i < n; i++) {
+        char *line = lines[i % 50];
+        if (!line) continue;
+        size_t len = strlen(line);
+        if (len && line[len - 1] == '\n') line[len - 1] = 0;
+        char row[560];
+        snprintf(row, sizeof(row), "  %s", line);
+        diag(root, row);
+    }
+    for (int i = 0; i < 50; i++) free(lines[i]);
 }
 
 static pid_t spawn_rt(const char *runtime, const char *root, const char *prog, const char *log_name) {
@@ -304,15 +372,35 @@ static pid_t spawn_rt(const char *runtime, const char *root, const char *prog, c
         dup2(fd, 2);
         close(fd);
     }
+    /* Runtime lives in nativeLibraryDir, which the app is allowed to execute. */
     execl(runtime, runtime, root, prog, (char *)NULL);
+    dprintf(2, "exec %s failed: %s\n", runtime, strerror(errno));
     _exit(127);
 }
 
-static int alive(pid_t pid) {
-    if (pid <= 0) return 0;
+static void report_child(const char *root, const char *name, pid_t pid, const char *log_name, int wait_ms) {
     int st = 0;
-    pid_t r = waitpid(pid, &st, WNOHANG);
-    return r == 0;
+    pid_t r = 0;
+    for (int waited = 0; waited < wait_ms; waited += 50) {
+        r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) break;
+        usleep(50000);
+    }
+    char line[256];
+    if (r == 0) {
+        snprintf(line, sizeof(line), "%s pid %d still running", name, (int)pid);
+    } else if (r < 0) {
+        snprintf(line, sizeof(line), "%s pid %d wait failed: %s", name, (int)pid, strerror(errno));
+    } else if (WIFEXITED(st)) {
+        snprintf(line, sizeof(line), "%s pid %d exit %d", name, (int)pid, WEXITSTATUS(st));
+    } else if (WIFSIGNALED(st)) {
+        snprintf(line, sizeof(line), "%s pid %d signal %d", name, (int)pid, WTERMSIG(st));
+    } else {
+        snprintf(line, sizeof(line), "%s pid %d status %d", name, (int)pid, st);
+    }
+    diag(root, line);
+    append_log(root, line);
+    diag_tail(root, log_name);
 }
 
 int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t err_len) {
@@ -321,16 +409,38 @@ int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t 
     /* stop previous */
     fd_boot_stop(root);
 
+    char diagp[1024];
+    diag_path(root, diagp, sizeof(diagp));
+    unlink(diagp);
+    char files_log[1024];
+    snprintf(files_log, sizeof(files_log), "%s/../../flydroid.log", root);
+    unlink(files_log);
+    diag(root, "flydroid boot diagnostics");
+    diag(root, runtime_path);
+    if (access(runtime_path, X_OK)) {
+        char line[256];
+        snprintf(line, sizeof(line), "runtime not executable: %s", strerror(errno));
+        diag(root, line);
+    } else {
+        diag(root, "runtime executable from nativeLibraryDir path");
+    }
+
     set_status(root, "starting binder");
     paint_status(root);
+    pid_t probe = spawn_rt(runtime_path, root, "--probe", "probe.log");
+    report_child(root, "probe", probe, "probe.log", 800);
+
     pid_t binder = spawn_rt(runtime_path, root, "--binderd", "binderd.log");
     usleep(200000);
-    if (!alive(binder)) {
+    int binder_st = 0;
+    if (waitpid(binder, &binder_st, WNOHANG) == binder) {
+        report_child(root, "binderd", binder, "binderd.log", 0);
         snprintf(err, err_len, "binder broker exited");
         set_status(root, "binder broker failed");
         paint_status(root);
         return -1;
     }
+    diag(root, "binderd still running");
     snprintf(path, sizeof(path), "%s/fly/binder.pid", root);
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd >= 0) { dprintf(fd, "%d\n", binder); close(fd); }
@@ -350,34 +460,24 @@ int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t 
     set_status(root, "starting servicemanager");
     paint_status(root);
     pid_t sm = spawn_rt(runtime_path, root, svc, "servicemanager.log");
-    usleep(400000);
+    report_child(root, "servicemanager", sm, "servicemanager.log", 1200);
     char status[512];
-    if (alive(sm)) {
-        snprintf(status, sizeof(status), "servicemanager running\npid %d", (int)sm);
-        append_log(root, status);
-    } else {
-        snprintf(status, sizeof(status), "servicemanager exited");
-        append_log(root, status);
-        /* keep going so the log and framebuffer still show the stage */
-    }
+    snprintf(status, sizeof(status), "servicemanager started pid %d", (int)sm);
 
     /* Try hwservicemanager, then zygote. Failures are recorded, not hidden. */
     const char *next[] = { "/system/bin/hwservicemanager", "/system/bin/vndservicemanager", NULL };
     for (int i = 0; next[i]; i++) {
         snprintf(path, sizeof(path), "%s%s", root, next[i]);
         if (access(path, R_OK)) continue;
-        pid_t p = spawn_rt(runtime_path, root, next[i], i == 0 ? "hwservicemanager.log" : "vndservicemanager.log");
-        usleep(200000);
-        char line[256];
-        snprintf(line, sizeof(line), "%s %s", next[i], alive(p) ? "running" : "exited");
-        append_log(root, line);
+        const char *logn = i == 0 ? "hwservicemanager.log" : "vndservicemanager.log";
+        pid_t p = spawn_rt(runtime_path, root, next[i], logn);
+        report_child(root, next[i], p, logn, 600);
     }
 
     snprintf(path, sizeof(path), "%s/system/bin/surfaceflinger", root);
     if (access(path, R_OK) == 0) {
         pid_t p = spawn_rt(runtime_path, root, "/system/bin/surfaceflinger", "surfaceflinger.log");
-        usleep(300000);
-        append_log(root, alive(p) ? "surfaceflinger running" : "surfaceflinger exited");
+        report_child(root, "surfaceflinger", p, "surfaceflinger.log", 800);
     }
 
     snprintf(path, sizeof(path), "%s/system/bin/app_process64", root);
@@ -386,17 +486,7 @@ int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t 
         append_log(root, "app_process64 present");
     }
 
-    char final_status[1024];
-    snprintf(path, sizeof(path), "%s/fly/boot.log", root);
-    char logbuf[700] = {0};
-    fd = open(path, O_RDONLY);
-    if (fd >= 0) {
-        ssize_t n = read(fd, logbuf, sizeof(logbuf) - 1);
-        if (n > 0) logbuf[n] = 0;
-        close(fd);
-    }
-    snprintf(final_status, sizeof(final_status), "boot stage\n%s", logbuf[0] ? logbuf : status);
-    set_status(root, final_status);
+    set_status(root, "boot diagnostics written");
     paint_status(root);
 
     snprintf(path, sizeof(path), "%s/fly/boot.pid", root);
@@ -407,8 +497,12 @@ int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t 
 
 int fd_boot_status(const char *root, char *buf, size_t buf_len) {
     char path[1024];
-    snprintf(path, sizeof(path), "%s/fly/status.txt", root);
+    diag_path(root, path, sizeof(path));
     int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        snprintf(path, sizeof(path), "%s/fly/status.txt", root);
+        fd = open(path, O_RDONLY);
+    }
     if (fd < 0) { snprintf(buf, buf_len, "not started\n"); return 0; }
     ssize_t n = read(fd, buf, buf_len - 1);
     close(fd);

@@ -21,6 +21,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -199,6 +200,12 @@ static void guest_path(const char *in, char *out, size_t out_len) {
     }
     if (starts_with(in, "/proc/self") || starts_with(in, "/proc/thread-self") || starts_with(in, "/dev/fd")
         || starts_with(in, g_root)) {
+        snprintf(out, out_len, "%s", in);
+        return;
+    }
+    /* Host character devices. The guest copies under root/dev are empty files. */
+    if (!strcmp(in, "/dev/null") || !strcmp(in, "/dev/zero") || !strcmp(in, "/dev/urandom")
+        || !strcmp(in, "/dev/random") || !strcmp(in, "/dev/ashmem")) {
         snprintf(out, out_len, "%s", in);
         return;
     }
@@ -468,6 +475,7 @@ static int load_elf(const char *path, loaded_elf *out) {
             }
         }
         if (mprotect((void *)page, map_len, prot ? prot : PROT_READ)) {
+            fprintf(stderr, "fd_rt: mprotect exec failed: %s\n", strerror(errno));
             free(ph); close(fd); return -1;
         }
         if (eh.e_phoff >= ph[i].p_offset && eh.e_phoff < ph[i].p_offset + ph[i].p_filesz) {
@@ -505,6 +513,50 @@ __asm__(
 );
 #endif
 
+static int run_probe(const char *root) {
+    struct utsname uts;
+    if (uname(&uts) == 0) fprintf(stderr, "kernel %s %s %s\n", uts.sysname, uts.release, uts.machine);
+    char ctx[256] = {0};
+    int cfd = open("/proc/self/attr/current", O_RDONLY);
+    if (cfd >= 0) {
+        ssize_t n = read(cfd, ctx, sizeof(ctx) - 1);
+        close(cfd);
+        if (n > 0) { ctx[n] = 0; fprintf(stderr, "selinux %s\n", ctx); }
+    } else {
+        fprintf(stderr, "selinux context unavailable: %s\n", strerror(errno));
+    }
+    int efd = open("/sys/fs/selinux/enforce", O_RDONLY);
+    if (efd >= 0) {
+        char b[8] = {0};
+        if (read(efd, b, sizeof(b) - 1) > 0) fprintf(stderr, "selinux enforce %s", b);
+        close(efd);
+    } else {
+        fprintf(stderr, "selinux enforce unreadable: %s\n", strerror(errno));
+    }
+    void *anon = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (anon == MAP_FAILED) fprintf(stderr, "anon mmap failed: %s\n", strerror(errno));
+    else if (mprotect(anon, 4096, PROT_READ | PROT_EXEC)) fprintf(stderr, "anon execmem failed: %s\n", strerror(errno));
+    else fprintf(stderr, "anon execmem ok\n");
+    if (anon != MAP_FAILED) munmap(anon, 4096);
+
+    char linker[1024];
+    snprintf(linker, sizeof(linker), "%s/system/bin/bootstrap/linker64", root);
+    if (access(linker, R_OK)) snprintf(linker, sizeof(linker), "%s/apex/com.android.runtime/bin/linker64", root);
+    int lfd = open(linker, O_RDONLY);
+    if (lfd < 0) fprintf(stderr, "guest linker unreadable %s: %s\n", linker, strerror(errno));
+    else {
+        void *fm = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, lfd, 0);
+        if (fm == MAP_FAILED) fprintf(stderr, "guest file mmap exec failed: %s\n", strerror(errno));
+        else { fprintf(stderr, "guest file mmap exec ok\n"); munmap(fm, 4096); }
+        close(lfd);
+    }
+    if (install_seccomp()) fprintf(stderr, "seccomp SIGSYS trap failed: %s\n", strerror(errno));
+    else fprintf(stderr, "seccomp SIGSYS trap installed\n");
+    fprintf(stderr, "seccomp user-notify not used\n");
+    fprintf(stderr, "runtime %s\n", g_rt);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: fd_rt ROOT PROGRAM [args...]\n");
@@ -516,6 +568,7 @@ int main(int argc, char **argv) {
     else g_rt[n] = 0;
 
     if (!strcmp(argv[2], "--binderd")) return fd_binderd_main(g_root);
+    if (!strcmp(argv[2], "--probe")) return run_probe(g_root);
 
     char prog[1024];
     guest_path(argv[2], prog, sizeof(prog));
@@ -565,12 +618,31 @@ int main(int argc, char **argv) {
     memcpy(sp, rnd, 16);
     uint64_t at_random = (uint64_t)sp;
 
-    char envbuf[3][64];
+    char envbuf[6][768];
     snprintf(envbuf[0], sizeof(envbuf[0]), "PATH=/system/bin:/vendor/bin");
     snprintf(envbuf[1], sizeof(envbuf[1]), "ANDROID_ROOT=/system");
     snprintf(envbuf[2], sizeof(envbuf[2]), "ANDROID_DATA=/data");
-    uint64_t env_ptr[4];
-    for (int i = 2; i >= 0; i--) {
+    snprintf(envbuf[3], sizeof(envbuf[3]),
+             "LD_LIBRARY_PATH=%s/system/lib64:%s/system_ext/lib64:%s/product/lib64:%s/vendor/lib64:%s/odm/lib64:%s/apex/com.android.runtime/lib64/bionic:%s/apex/com.android.runtime/lib64",
+             g_root, g_root, g_root, g_root, g_root, g_root, g_root);
+    snprintf(envbuf[4], sizeof(envbuf[4]), "LD_CONFIG_FILE=%s/linkerconfig/ld.config.txt", g_root);
+    snprintf(envbuf[5], sizeof(envbuf[5]), "FLYDROID_ROOT=%s", g_root);
+    char preload[640];
+    const char *hook = getenv("FLYDROID_HOOK");
+    if (hook && hook[0]) snprintf(preload, sizeof(preload), "LD_PRELOAD=%s", hook);
+    else {
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s", g_rt);
+        char *slash = strrchr(dir, '/');
+        if (slash) *slash = 0;
+        snprintf(preload, sizeof(preload), "LD_PRELOAD=%s/libfd_hook.so", dir);
+    }
+    uint64_t env_ptr[8];
+    size_t plen = strlen(preload) + 1;
+    sp -= plen;
+    memcpy(sp, preload, plen);
+    env_ptr[6] = (uint64_t)sp;
+    for (int i = 5; i >= 0; i--) {
         size_t len = strlen(envbuf[i]) + 1;
         sp -= len;
         memcpy(sp, envbuf[i], len);
@@ -597,19 +669,23 @@ int main(int argc, char **argv) {
         0, 0
     };
     int auxc = (int)(sizeof(aux) / sizeof(aux[0]));
-    size_t words = 1 + (size_t)gargc + 1 + 3 + 1 + (size_t)auxc;
+    size_t words = 1 + (size_t)gargc + 1 + 7 + 1 + (size_t)auxc;
     sp -= words * 8 + 64;
     sp = (uint8_t *)((uintptr_t)sp & ~0xfull);
     uint64_t *w = (uint64_t *)sp;
     *w++ = (uint64_t)gargc;
     for (int i = 0; i < gargc; i++) *w++ = argv_ptr[i];
     *w++ = 0;
-    for (int i = 0; i < 3; i++) *w++ = env_ptr[i];
+    for (int i = 0; i < 7; i++) *w++ = env_ptr[i];
     *w++ = 0;
     for (int i = 0; i < auxc; i++) *w++ = aux[i];
 
     if (install_seccomp()) {
-        fprintf(stderr, "fd_rt: seccomp unavailable\n");
+        fprintf(stderr, "fd_rt: seccomp SIGSYS trap failed: %s\n", strerror(errno));
+        fprintf(stderr, "fd_rt: seccomp user-notify not used\n");
+    } else {
+        fprintf(stderr, "fd_rt: seccomp SIGSYS trap installed\n");
+        fprintf(stderr, "fd_rt: seccomp user-notify not used\n");
     }
     jump_to(entry, (uint64_t)sp);
     return 0;
