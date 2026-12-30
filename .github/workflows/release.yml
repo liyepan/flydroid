@@ -89,22 +89,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            PRERELEASE=false
-            TITLE="flydroid ${TAG}"
-          else
-            TAG="main-${GITHUB_SHA::12}"
-            PRERELEASE=true
-            TITLE="flydroid main ${GITHUB_SHA::12}"
-          fi
-          NOTES="APK build from ${GITHUB_SHA}. Firmware is not included. If release secrets are absent, the APK uses a debug signature."
+          VERSION=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts | head -n 1)
+          TAG="v${VERSION}"
+          APK="flydroid-${VERSION}.apk"
+          cp flydroid.apk "$APK"
+          NOTES="flydroid ${VERSION}（提交 ${GITHUB_SHA::7}）。不含固件，请从魅族官网下载 update.zip 后在 App 内导入。"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" flydroid.apk --clobber
+            gh release upload "$TAG" "$APK" --clobber
+            gh release edit "$TAG" --draft=false --prerelease=false --latest --title "flydroid ${VERSION}" --notes "$NOTES"
           else
-            if [ "$PRERELEASE" = true ]; then
-              gh release create "$TAG" flydroid.apk --title "$TITLE" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
-            else
-              gh release create "$TAG" flydroid.apk --title "$TITLE" --notes "$NOTES" --target "$GITHUB_SHA"
-            fi
+            gh release create "$TAG" "$APK" --title "flydroid ${VERSION}" --notes "$NOTES" --target "$GITHUB_SHA" --latest
           fi
+          # 清理旧的草稿和 main-* 预发行
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft or (.tag_name|startswith("main-"))) | select(.tag_name != "'"$TAG"'") | "\(.id) \(.tag_name)"' |
+          while read -r ID T; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${ID}" || true
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${T}" >/dev/null 2>&1 || true
+          done
