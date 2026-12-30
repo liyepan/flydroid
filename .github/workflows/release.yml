@@ -1,0 +1,105 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build release APK
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Sign APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          UNSIGNED=$(find app/build/outputs/apk/release -name "*-unsigned.apk" -o -name "*-release.apk" | head -n 1)
+          if [ -z "$UNSIGNED" ]; then
+            echo "release apk missing" >&2
+            find app/build/outputs/apk -type f >&2
+            exit 1
+          fi
+          OUT=flydroid.apk
+          if [ -n "${ANDROID_KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ] && [ -n "${ANDROID_KEY_ALIAS}" ] && [ -n "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.keystore
+            apksigner sign \
+              --ks /tmp/release.keystore \
+              --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "${ANDROID_KEY_PASSWORD}" \
+              --out "$OUT" \
+              "$UNSIGNED"
+            rm -f /tmp/release.keystore
+            echo "signed with release keystore"
+          else
+            keytool -genkeypair -keystore /tmp/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=flydroid debug,O=flydroid,C=CN"
+            apksigner sign \
+              --ks /tmp/debug.keystore \
+              --ks-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --key-pass pass:android \
+              --out "$OUT" \
+              "$UNSIGNED"
+            rm -f /tmp/debug.keystore
+            echo "signed with generated debug key"
+          fi
+          apksigner verify --verbose "$OUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PRERELEASE=false
+            TITLE="flydroid ${TAG}"
+          else
+            TAG="main-${GITHUB_SHA::12}"
+            PRERELEASE=true
+            TITLE="flydroid main ${GITHUB_SHA::12}"
+          fi
+          NOTES="APK build from ${GITHUB_SHA}. Firmware is not included. If release secrets are absent, the APK uses a debug signature."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" flydroid.apk --clobber
+          else
+            if [ "$PRERELEASE" = true ]; then
+              gh release create "$TAG" flydroid.apk --title "$TITLE" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
+            else
+              gh release create "$TAG" flydroid.apk --title "$TITLE" --notes "$NOTES" --target "$GITHUB_SHA"
+            fi
+          fi
