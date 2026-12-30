@@ -13,7 +13,7 @@ public final class Native {
 
     public static native void unpack(String zip, String out, Progress cb);
     public static native void prepare(String root);
-    public static native void boot(String root, String runtime);
+    public static native void boot(String root, String runtime, String allow);
     public static native String status(String root);
     public static native void stop(String root);
     public static native int[] fbInfo(String root);

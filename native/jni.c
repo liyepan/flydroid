@@ -56,14 +56,16 @@ Java_com_flydroid_app_Native_prepare(JNIEnv *env, jclass cls, jstring root) {
 }
 
 JNIEXPORT void JNICALL
-Java_com_flydroid_app_Native_boot(JNIEnv *env, jclass cls, jstring root, jstring runtime) {
+Java_com_flydroid_app_Native_boot(JNIEnv *env, jclass cls, jstring root, jstring runtime, jstring allow) {
     (void)cls;
     const char *r = (*env)->GetStringUTFChars(env, root, NULL);
     const char *rt = (*env)->GetStringUTFChars(env, runtime, NULL);
+    const char *al = allow ? (*env)->GetStringUTFChars(env, allow, NULL) : NULL;
     char err[1024] = {0};
-    int rc = fd_boot_guest(r, rt, err, sizeof(err));
+    int rc = fd_boot_guest(r, rt, al, err, sizeof(err));
     (*env)->ReleaseStringUTFChars(env, root, r);
     (*env)->ReleaseStringUTFChars(env, runtime, rt);
+    if (allow && al) (*env)->ReleaseStringUTFChars(env, allow, al);
     if (rc) throw_io(env, err[0] ? err : "boot failed");
 }
 

@@ -33,7 +33,7 @@ int fd_symlink_sb(const char *target, const char *linkpath, char *err, size_t er
 int fd_open_sb(const char *path, int flags, int mode);
 
 int fd_prepare_guest(const char *root, char *err, size_t err_len);
-int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t err_len);
+int fd_boot_guest(const char *root, const char *runtime_path, const char *allow, char *err, size_t err_len);
 int fd_boot_status(const char *root, char *buf, size_t buf_len);
 void fd_boot_stop(const char *root);
 

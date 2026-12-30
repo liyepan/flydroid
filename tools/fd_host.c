@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(argv[1], "boot") && argc == 4) {
-        if (fd_prepare_guest(argv[2], err, sizeof(err)) || fd_boot_guest(argv[2], argv[3], err, sizeof(err))) {
+        if (fd_prepare_guest(argv[2], err, sizeof(err)) || fd_boot_guest(argv[2], argv[3], NULL, err, sizeof(err))) {
             fprintf(stderr, "boot failed: %s\n", err);
             return 1;
         }

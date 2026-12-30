@@ -18,10 +18,43 @@
 #include <unistd.h>
 
 static char g_root[512];
+static char g_native[512];
+static char g_allow[12][512];
+static int g_nallow;
+
+static int prefix_of(const char *path, const char *pre) {
+    size_t n = strlen(pre);
+    return !strncmp(path, pre, n) && (path[n] == 0 || path[n] == '/');
+}
+
+static void add_allow(const char *p) {
+    if (!p || p[0] != '/' || g_nallow >= 12) return;
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", p);
+    size_t n = strlen(tmp);
+    while (n > 1 && tmp[n - 1] == '/') tmp[--n] = 0;
+    for (int i = 0; i < g_nallow; i++) if (!strcmp(g_allow[i], tmp)) return;
+    snprintf(g_allow[g_nallow++], sizeof(g_allow[0]), "%s", tmp);
+}
+
+static void load_allow(void) {
+    const char *env = getenv("FLYDROID_ALLOW");
+    if (env && env[0]) {
+        char buf[2048];
+        snprintf(buf, sizeof(buf), "%s", env);
+        char *save = NULL;
+        for (char *tok = strtok_r(buf, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) add_allow(tok);
+    }
+    if (g_root[0]) add_allow(g_root);
+    const char *nat = getenv("FLYDROID_NATIVE");
+    if (nat && nat[0] == '/') snprintf(g_native, sizeof(g_native), "%s", nat);
+    if (g_native[0]) add_allow(g_native);
+}
 
 __attribute__((constructor)) static void init_root(void) {
     const char *r = getenv("FLYDROID_ROOT");
     if (r) snprintf(g_root, sizeof(g_root), "%s", r);
+    load_allow();
     /* Linker has started. Put our SIGSYS handler back if the guest replaced it. */
     void (*reinstall)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "fd_reinstall_sigsys");
     if (reinstall) reinstall();
@@ -59,6 +92,8 @@ static int guest_prefix(const char *path) {
     };
     if (!path || path[0] != '/' || !g_root[0]) return 0;
     if (!strncmp(path, g_root, strlen(g_root))) return 0;
+    for (int i = 0; i < g_nallow; i++) if (prefix_of(path, g_allow[i])) return 0;
+    if (g_native[0] && prefix_of(path, "/fly/lib")) return 0;
     if (!strncmp(path, "/proc/self", 10) || !strncmp(path, "/dev/fd", 7)) return 0;
     if (!strcmp(path, "/dev/null") || !strcmp(path, "/dev/zero") || !strcmp(path, "/dev/urandom")
         || !strcmp(path, "/dev/random")) return 0;
@@ -70,6 +105,12 @@ static int guest_prefix(const char *path) {
 }
 
 static void rewrite(const char *path, char *out, size_t n) {
+    if (path && g_native[0] && prefix_of(path, "/fly/lib")) {
+        const char *rest = path + 8;
+        if (rest[0] == 0) snprintf(out, n, "%s", g_native);
+        else snprintf(out, n, "%s%s", g_native, rest);
+        return;
+    }
     if (!guest_prefix(path)) {
         snprintf(out, n, "%s", path ? path : "");
         return;

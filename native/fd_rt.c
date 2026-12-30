@@ -160,6 +160,9 @@
 
 static char g_root[512];
 static char g_rt[512];
+static char g_native[512];
+static char g_allow[12][512];
+static int g_nallow;
 static uid_t g_uid = 0, g_euid = 0, g_gid = 0, g_egid = 0;
 static struct sigaction g_sigsys_act;
 static volatile int g_sigsys_reinstall;
@@ -278,16 +281,60 @@ static int resolve_guest(const char *guest, char *out, size_t out_len) {
     return -1;
 }
 
+static void add_allow(const char *p) {
+    if (!p || p[0] != '/' || g_nallow >= 12) return;
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", p);
+    size_t n = strlen(tmp);
+    while (n > 1 && tmp[n - 1] == '/') tmp[--n] = 0;
+    for (int i = 0; i < g_nallow; i++) if (!strcmp(g_allow[i], tmp)) return;
+    snprintf(g_allow[g_nallow++], sizeof(g_allow[0]), "%s", tmp);
+}
+
+static void load_allow(void) {
+    g_nallow = 0;
+    const char *env = getenv("FLYDROID_ALLOW");
+    if (env && env[0]) {
+        char buf[2048];
+        snprintf(buf, sizeof(buf), "%s", env);
+        char *save = NULL;
+        for (char *tok = strtok_r(buf, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) add_allow(tok);
+    }
+    add_allow(g_root);
+    snprintf(g_native, sizeof(g_native), "%s", g_rt);
+    char *slash = strrchr(g_native, '/');
+    if (slash) *slash = 0;
+    const char *nat = getenv("FLYDROID_NATIVE");
+    if (nat && nat[0] == '/') snprintf(g_native, sizeof(g_native), "%s", nat);
+    add_allow(g_native);
+}
+
+static int path_allowed(const char *in) {
+    for (int i = 0; i < g_nallow; i++) if (starts_with(in, g_allow[i])) return 1;
+    return 0;
+}
+
+/* Guest-visible hook path. The file stays in nativeLibraryDir so mmap/exec stay allowed. */
+static int redirect_fly_lib(const char *in, char *out, size_t out_len) {
+    if (!g_native[0] || !starts_with(in, "/fly/lib")) return 0;
+    const char *rest = in + 8;
+    if (rest[0] == 0) snprintf(out, out_len, "%s", g_native);
+    else if (rest[0] == '/') snprintf(out, out_len, "%s%s", g_native, rest);
+    else return 0;
+    return 1;
+}
+
 static void guest_path(const char *in, char *out, size_t out_len) {
     if (!in || in[0] != '/') {
         snprintf(out, out_len, "%s", in ? in : "");
         return;
     }
     if (starts_with(in, "/proc/self") || starts_with(in, "/proc/thread-self") || starts_with(in, "/dev/fd")
-        || starts_with(in, g_root)) {
+        || starts_with(in, g_root) || path_allowed(in)) {
         snprintf(out, out_len, "%s", in);
         return;
     }
+    if (redirect_fly_lib(in, out, out_len)) return;
     /* Host character devices. The guest copies under root/dev are empty files. */
     if (!strcmp(in, "/dev/null") || !strcmp(in, "/dev/zero") || !strcmp(in, "/dev/urandom")
         || !strcmp(in, "/dev/random") || !strcmp(in, "/dev/ashmem")) {
@@ -502,9 +549,23 @@ static long dispatch(long nr, long *a) {
         nav[1] = g_root;
         nav[2] = (char *)path;
         for (int i = 1; i < argc; i++) nav[2 + i] = argv[i];
-        char *env_root = NULL;
+        char *env_root = NULL, *env_allow = NULL, *env_native = NULL, *env_lib = NULL, *env_cfg = NULL;
         if (asprintf(&env_root, "FLYDROID_ROOT=%s", g_root) < 0) return -ENOMEM;
-        char *envp[] = { env_root, (char *)"PATH=/system/bin:/vendor/bin", (char *)"ANDROID_ROOT=/system", NULL };
+        const char *allow = getenv("FLYDROID_ALLOW");
+        if (asprintf(&env_allow, "FLYDROID_ALLOW=%s", allow ? allow : "") < 0) return -ENOMEM;
+        if (asprintf(&env_native, "FLYDROID_NATIVE=%s", g_native) < 0) return -ENOMEM;
+        const char *llp = getenv("LD_LIBRARY_PATH");
+        const char *cfg = getenv("LD_CONFIG_FILE");
+        if (asprintf(&env_lib, "LD_LIBRARY_PATH=%s", llp ? llp : "") < 0) return -ENOMEM;
+        if (asprintf(&env_cfg, "LD_CONFIG_FILE=%s", cfg ? cfg : "") < 0) return -ENOMEM;
+        char *envp[] = {
+            env_root, env_allow, env_native, env_lib, env_cfg,
+            (char *)"LD_PRELOAD=/fly/lib/libfd_hook.so",
+            (char *)"PATH=/system/bin:/vendor/bin",
+            (char *)"ANDROID_ROOT=/system",
+            (char *)"ANDROID_DATA=/data",
+            NULL
+        };
         return raw6(NR_execve, (long)g_rt, (long)nav, (long)envp, 0, 0, 0);
     }
     default:
@@ -882,6 +943,10 @@ static int run_probe(const char *root) {
     else fprintf(stderr, "seccomp SIGSYS trap installed\n");
     fprintf(stderr, "seccomp user-notify not used\n");
     fprintf(stderr, "runtime %s\n", g_rt);
+    char hook[640];
+    snprintf(hook, sizeof(hook), "%s/libfd_hook.so", g_native);
+    if (access(hook, R_OK)) fprintf(stderr, "hook library missing %s\n", hook);
+    else fprintf(stderr, "hook library readable\n");
     return 0;
 }
 
@@ -894,7 +959,14 @@ int main(int argc, char **argv) {
     ssize_t n = readlink("/proc/self/exe", g_rt, sizeof(g_rt) - 1);
     if (n < 0) snprintf(g_rt, sizeof(g_rt), "%s", argv[0]);
     else g_rt[n] = 0;
+    load_allow();
 
+    if (!strcmp(argv[2], "--rewrite") && argc >= 4) {
+        char out[1024];
+        guest_path(argv[3], out, sizeof(out));
+        puts(out);
+        return 0;
+    }
     if (!strcmp(argv[2], "--binderd")) return fd_binderd_main(g_root);
     if (!strcmp(argv[2], "--probe")) return run_probe(g_root);
     if (!strcmp(argv[2], "--selftest")) {
@@ -978,16 +1050,12 @@ int main(int argc, char **argv) {
              g_root, g_root, g_root, g_root, g_root, g_root, g_root);
     snprintf(envbuf[4], sizeof(envbuf[4]), "LD_CONFIG_FILE=%s/linkerconfig/ld.config.txt", g_root);
     snprintf(envbuf[5], sizeof(envbuf[5]), "FLYDROID_ROOT=%s", g_root);
+    /* Guest path, redirected to nativeLibraryDir. A host /data/app path would be
+     * rewritten into the guest root and the linker would not find the library. */
     char preload[640];
     const char *hook = getenv("FLYDROID_HOOK");
     if (hook && hook[0]) snprintf(preload, sizeof(preload), "LD_PRELOAD=%s", hook);
-    else {
-        char dir[512];
-        snprintf(dir, sizeof(dir), "%s", g_rt);
-        char *slash = strrchr(dir, '/');
-        if (slash) *slash = 0;
-        snprintf(preload, sizeof(preload), "LD_PRELOAD=%s/libfd_hook.so", dir);
-    }
+    else snprintf(preload, sizeof(preload), "LD_PRELOAD=/fly/lib/libfd_hook.so");
     uint64_t env_ptr[8];
     size_t plen = strlen(preload) + 1;
     sp -= plen;

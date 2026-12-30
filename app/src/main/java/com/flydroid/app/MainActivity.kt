@@ -253,8 +253,16 @@ private fun FlydroidApp() {
                         thread(name = "guest-boot") {
                             try {
                                 Native.prepare(root.absolutePath)
-                                val runtime = File(context.applicationInfo.nativeLibraryDir, "libfd_rt.so")
-                                Native.boot(root.absolutePath, runtime.absolutePath)
+                                val info = context.applicationInfo
+                                val runtime = File(info.nativeLibraryDir, "libfd_rt.so")
+                                val allow = buildList {
+                                    add(info.nativeLibraryDir)
+                                    add(info.dataDir)
+                                    add(info.sourceDir)
+                                    File(info.sourceDir).parent?.let { add(it) }
+                                    info.splitSourceDirs?.forEach { add(it) }
+                                }.joinToString(":")
+                                Native.boot(root.absolutePath, runtime.absolutePath, allow)
                                 val diag = Native.status(root.absolutePath)
                                 note(diag)
                                 val logFile = File(context.filesDir, "flydroid.log")

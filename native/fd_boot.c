@@ -253,7 +253,7 @@ static int activate_apex_dir(const char *root, const char *dir, char *err, size_
 int fd_prepare_guest(const char *root, char *err, size_t err_len) {
     if (fd_sandbox_begin(root, err, err_len)) return -1;
     char path[1024];
-    const char *dirs[] = { "dev", "proc", "sys", "data", "data/local", "data/local/tmp", "mnt", "fly", "linkerconfig", "metadata", NULL };
+    const char *dirs[] = { "dev", "proc", "sys", "data", "data/local", "data/local/tmp", "mnt", "fly", "fly/lib", "linkerconfig", "metadata", NULL };
     for (int i = 0; dirs[i]; i++) {
         snprintf(path, sizeof(path), "%s/%s", root, dirs[i]);
         if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
@@ -282,8 +282,10 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
         "namespace.default.permitted.paths += /odm/${LIB}\n"
         "namespace.default.permitted.paths += /apex/com.android.runtime/${LIB}\n"
         "namespace.default.permitted.paths += /apex/com.android.runtime/${LIB}/bionic\n"
+        "namespace.default.permitted.paths += /fly/lib\n"
         "namespace.default.search.paths += /apex/com.android.runtime/${LIB}\n"
         "namespace.default.search.paths += /apex/com.android.runtime/${LIB}/bionic\n"
+        "namespace.default.search.paths += /fly/lib\n"
         "namespace.default.link.default.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so\n");
     /* system-as-root style links expected by Android init */
     snprintf(path, sizeof(path), "%s/system/bin", root);
@@ -404,7 +406,7 @@ static void report_child(const char *root, const char *name, pid_t pid, const ch
     diag_tail(root, "sigsys.log");
 }
 
-int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t err_len) {
+int fd_boot_guest(const char *root, const char *runtime_path, const char *allow, char *err, size_t err_len) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/fly/boot.pid", root);
     /* stop previous */
@@ -427,6 +429,29 @@ int fd_boot_guest(const char *root, const char *runtime_path, char *err, size_t 
         diag(root, line);
     } else {
         diag(root, "runtime executable from nativeLibraryDir path");
+    }
+    char native[512];
+    snprintf(native, sizeof(native), "%s", runtime_path);
+    char *slash = strrchr(native, '/');
+    if (slash) *slash = 0;
+    char hook[640];
+    snprintf(hook, sizeof(hook), "%s/libfd_hook.so", native);
+    if (access(hook, R_OK)) {
+        char line[768];
+        snprintf(line, sizeof(line), "hook library missing: %s", hook);
+        diag(root, line);
+    } else {
+        diag(root, "hook library readable from nativeLibraryDir");
+    }
+    setenv("FLYDROID_NATIVE", native, 1);
+    setenv("FLYDROID_HOOK", "/fly/lib/libfd_hook.so", 1);
+    setenv("FLYDROID_ROOT", root, 1);
+    if (allow && allow[0]) setenv("FLYDROID_ALLOW", allow, 1);
+    else setenv("FLYDROID_ALLOW", native, 1);
+    {
+        char line[768];
+        snprintf(line, sizeof(line), "path allowlist %s", getenv("FLYDROID_ALLOW"));
+        diag(root, line);
     }
 
     set_status(root, "starting binder");
