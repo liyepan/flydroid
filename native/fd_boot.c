@@ -374,8 +374,99 @@ static void report_child(const char *root, const char *name, pid_t pid, const ch
         close(sfd);
     }
     diag_tail(root, log_name);
-    snapshot_sigsys(root);
-    diag_tail(root, "sigsys.snap");
+    char trace[1024];
+    snprintf(trace, sizeof(trace), "%s/fly/sigsys.on", root);
+    if (access(trace, R_OK) == 0) {
+        snapshot_sigsys(root);
+        diag_tail(root, "sigsys.snap");
+    }
+}
+
+static int log_cannot_link_default(const char *root, const char *log_name) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/fly/%s", root, log_name);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[512];
+    int link = 0, ns = 0;
+    while (fgets(buf, sizeof(buf), f)) {
+        if (strstr(buf, "CANNOT LINK")) link = 1;
+        if (strstr(buf, "namespace (default)")) ns = 1;
+    }
+    fclose(f);
+    return link && ns;
+}
+
+static void build_ld_library_path(const char *root, char *out, size_t n) {
+    snprintf(out, n, "/system/lib64:/system_ext/lib64:/product/lib64:/vendor/lib64:/odm/lib64");
+    char apex[1024];
+    snprintf(apex, sizeof(apex), "%s/apex", root);
+    DIR *d = opendir(apex);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.' || strchr(de->d_name, '@')) continue;
+        char lib[1100];
+        snprintf(lib, sizeof(lib), "%s/apex/%s/lib64", root, de->d_name);
+        struct stat st;
+        if (stat(lib, &st) || !S_ISDIR(st.st_mode)) continue;
+        size_t used = strlen(out);
+        if (used + strlen(de->d_name) + 16 >= n) break;
+        snprintf(out + used, n - used, ":/apex/%s/lib64", de->d_name);
+    }
+    closedir(d);
+}
+
+static void copy_log(const char *root, const char *from, const char *to) {
+    char src[1024], dst[1024];
+    snprintf(src, sizeof(src), "%s/fly/%s", root, from);
+    snprintf(dst, sizeof(dst), "%s/fly/%s", root, to);
+    int in = open(src, O_RDONLY);
+    if (in < 0) return;
+    int out = open(dst, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (out < 0) { close(in); return; }
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof(buf))) > 0) write(out, buf, (size_t)n);
+    close(in);
+    close(out);
+}
+
+static void append_file_diag(const char *root, const char *log_name) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/fly/%s", root, log_name);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        diag(root, "linker-list log missing");
+        return;
+    }
+    char buf[512];
+    int n = 0;
+    while (fgets(buf, sizeof(buf), f)) {
+        char *nl = strchr(buf, '\n');
+        if (nl) *nl = 0;
+        if (n < 40 || strstr(buf, "CANNOT LINK") || strstr(buf, "Using config section")
+            || strstr(buf, "using default configuration") || strstr(buf, "ld.config")) {
+            char row[560];
+            snprintf(row, sizeof(row), "  %s", buf);
+            diag(root, row);
+        }
+        n++;
+    }
+    fclose(f);
+    char sum[80];
+    snprintf(sum, sizeof(sum), "linker-list lines %d", n);
+    diag(root, sum);
+}
+
+static pid_t retry_ld_path(const char *runtime, const char *root, char **gargv, const char *log_name, int sockfd, const char *ldpath) {
+    char first[64];
+    snprintf(first, sizeof(first), "%s.first", log_name);
+    copy_log(root, log_name, first);
+    setenv("LD_LIBRARY_PATH", ldpath, 1);
+    pid_t p = spawn_argv(runtime, root, gargv, log_name, sockfd);
+    unsetenv("LD_LIBRARY_PATH");
+    return p;
 }
 
 static int guest_readable(const char *root, const char *guest) {
@@ -448,6 +539,9 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
     char sigsys[1024];
     snprintf(sigsys, sizeof(sigsys), "%s/fly/sigsys.log", root);
     unlink(sigsys);
+    char openlog[1024];
+    snprintf(openlog, sizeof(openlog), "%s/fly/linkerconfig-open.log", root);
+    unlink(openlog);
     char files_log[1024];
     snprintf(files_log, sizeof(files_log), "%s/../../flydroid.log", root);
     unlink(files_log);
@@ -501,7 +595,11 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         if (fd_write_linker_config(root, lerr, sizeof(lerr))) {
             diag(root, lerr);
         }
-        if (guest_readable(root, "/apex/com.android.runtime/bin/linkerconfig")) {
+        char skip[1024];
+        snprintf(skip, sizeof(skip), "%s/fly/linkerconfig.skip", root);
+        if (access(skip, R_OK) == 0) {
+            diag(root, "linkerconfig skipped after crash; using generated config");
+        } else if (guest_readable(root, "/apex/com.android.runtime/bin/linkerconfig")) {
             char guest_dir[1024];
             snprintf(guest_dir, sizeof(guest_dir), "%s/fly/ldguest", root);
             fd_mkdirs(guest_dir, lerr, sizeof(lerr));
@@ -538,10 +636,28 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
                 snprintf(lline, sizeof(lline), "linkerconfig pid %d exit %d", (int)lp, WEXITSTATUS(lst));
             } else if (lw == lp && WIFSIGNALED(lst)) {
                 snprintf(lline, sizeof(lline), "linkerconfig pid %d signal %d", (int)lp, WTERMSIG(lst));
+                int sfd = open(skip, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+                if (sfd >= 0) { dprintf(sfd, "signal %d\n", WTERMSIG(lst)); close(sfd); }
             } else {
                 snprintf(lline, sizeof(lline), "linkerconfig pid %d wait failed", (int)lp);
             }
             diag(root, lline);
+            {
+                char logp[1024];
+                snprintf(logp, sizeof(logp), "%s/fly/linkerconfig.log", root);
+                FILE *lf = fopen(logp, "r");
+                if (lf) {
+                    char buf[256];
+                    while (fgets(buf, sizeof(buf), lf)) {
+                        if (strstr(buf, "postmortem")) {
+                            char *nl = strchr(buf, '\n');
+                            if (nl) *nl = 0;
+                            diag(root, buf);
+                        }
+                    }
+                    fclose(lf);
+                }
+            }
             {
                 char svc[1024];
                 snprintf(svc, sizeof(svc), "%s/fly/services.txt", root);
@@ -561,16 +677,43 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
             return -1;
         }
         diag(root, "linker config ready");
+        {
+            char dir[1024], cfgp[1024];
+            snprintf(dir, sizeof(dir), "%s/linkerconfig", root);
+            snprintf(cfgp, sizeof(cfgp), "%s/linkerconfig/ld.config.txt", root);
+            chmod(dir, 0755);
+            chmod(cfgp, 0644);
+            struct stat st;
+            if (!stat(cfgp, &st)) {
+                char mode[96];
+                snprintf(mode, sizeof(mode), "ld.config.txt mode %o %s",
+                         (unsigned)(st.st_mode & 0777),
+                         (st.st_mode & 0004) ? "world-readable" : "not world-readable");
+                diag(root, mode);
+            } else {
+                diag(root, "ld.config.txt missing after write");
+            }
+        }
         fd_sandbox_end();
+    }
+    {
+        char *pargs[] = { (char *)"--props", NULL };
+        pid_t props = spawn_argv(runtime_path, root, pargs, "props.log", -1);
+        usleep(150000);
+        report_child(root, "property-service", props, "props.log", 200);
     }
     if (guest_readable(root, "/system/bin/linker64") || guest_readable(root, "/apex/com.android.runtime/bin/linker64")) {
         const char *linker = guest_readable(root, "/system/bin/linker64")
             ? "/system/bin/linker64" : "/apex/com.android.runtime/bin/linker64";
         char *largs[] = { (char *)linker, (char *)"--list", (char *)"/system/bin/surfaceflinger", NULL };
+        diag(root, "linker-list starting");
         setenv("LD_DEBUG", "all", 1);
         pid_t lp = spawn_argv(runtime_path, root, largs, "linker-list.log", -1);
-        report_child(root, "linker-list", lp, "linker-list.log", 1500);
+        report_child(root, "linker-list", lp, "linker-list.log", 8000);
         unsetenv("LD_DEBUG");
+        append_file_diag(root, "linker-list.log");
+    } else {
+        diag(root, "linker64 missing; linker-list skipped");
     }
 
     set_status(root, "starting binder");
@@ -589,12 +732,6 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         return -1;
     }
     diag(root, "binderd still running");
-    {
-        char *pargs[] = { (char *)"--props", NULL };
-        pid_t props = spawn_argv(runtime_path, root, pargs, "props.log", -1);
-        usleep(150000);
-        report_child(root, "property-service", props, "props.log", 200);
-    }
     {
         char *cargs[] = { (char *)"--composer", NULL };
         pid_t composer = spawn_argv(runtime_path, root, cargs, "composer-virt.log", -1);
@@ -643,6 +780,8 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
     };
     diag(root, "software gralloc uses memfd ashmem");
     diag(root, "qti composer skipped; virtual composer owns the display");
+    char ldpath[4096];
+    build_ld_library_path(root, ldpath, sizeof(ldpath));
     const char *logs[] = {
         "hwservicemanager.log", "vndservicemanager.log", "allocator.log", "power.log"
     };
@@ -655,16 +794,36 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         }
         pid_t p = spawn_rt(runtime_path, root, next[i], logs[i]);
         report_child(root, next[i], p, logs[i], i == 3 ? 1500 : 500);
+        if (log_cannot_link_default(root, logs[i])) {
+            char note[160];
+            snprintf(note, sizeof(note), "%s retry with LD_LIBRARY_PATH", next[i]);
+            diag(root, note);
+            char *rargv[] = { (char *)next[i], NULL };
+            p = retry_ld_path(runtime_path, root, rargv, logs[i], -1, ldpath);
+            report_child(root, next[i], p, logs[i], i == 3 ? 1500 : 500);
+        }
     }
 
     if (guest_readable(root, "/system/bin/surfaceflinger")) {
         pid_t p = spawn_rt(runtime_path, root, "/system/bin/surfaceflinger", "surfaceflinger.log");
         report_child(root, "surfaceflinger", p, "surfaceflinger.log", 800);
+        if (log_cannot_link_default(root, "surfaceflinger.log")) {
+            diag(root, "surfaceflinger retry with LD_LIBRARY_PATH");
+            char *rargv[] = { (char *)"/system/bin/surfaceflinger", NULL };
+            p = retry_ld_path(runtime_path, root, rargv, "surfaceflinger.log", -1, ldpath);
+            report_child(root, "surfaceflinger", p, "surfaceflinger.log", 800);
+        }
     }
 
     if (guest_readable(root, "/system/bin/bootanimation")) {
         pid_t p = spawn_rt(runtime_path, root, "/system/bin/bootanimation", "bootanimation.log");
         report_child(root, "bootanimation", p, "bootanimation.log", 400);
+        if (log_cannot_link_default(root, "bootanimation.log")) {
+            diag(root, "bootanimation retry with LD_LIBRARY_PATH");
+            char *rargv[] = { (char *)"/system/bin/bootanimation", NULL };
+            p = retry_ld_path(runtime_path, root, rargv, "bootanimation.log", -1, ldpath);
+            report_child(root, "bootanimation", p, "bootanimation.log", 400);
+        }
     }
 
     if (guest_readable(root, "/system/bin/app_process64")) {
@@ -683,6 +842,11 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         };
         pid_t zp = spawn_argv(runtime_path, root, zargv, "zygote.log", zsock);
         report_child(root, "zygote64", zp, "zygote.log", 1500);
+        if (log_cannot_link_default(root, "zygote.log")) {
+            diag(root, "zygote64 retry with LD_LIBRARY_PATH");
+            zp = retry_ld_path(runtime_path, root, zargv, "zygote.log", zsock, ldpath);
+            report_child(root, "zygote64", zp, "zygote.log", 1500);
+        }
         if (zsock >= 0) close(zsock);
     }
 

@@ -563,19 +563,29 @@ private fun snapshotLogs(root: File, uiLog: String): String {
     val out = StringBuilder()
     out.append(uiLog).append('\n')
     val names = listOf(
-        "fly/services.txt", "fly/diag.log", "fly/boot.log", "fly/sigsys.log",
+        "fly/services.txt", "fly/diag.log", "fly/boot.log",
+        "fly/linker-list.log", "fly/linkerconfig.log", "fly/linkerconfig-open.log",
         "fly/props.log", "fly/servicemanager.log", "fly/hwservicemanager.log",
-        "fly/vndservicemanager.log", "fly/surfaceflinger.log", "fly/zygote.log",
+        "fly/vndservicemanager.log", "fly/power.log", "fly/surfaceflinger.log", "fly/zygote.log",
         "fly/bootanimation.log", "fly/composer-virt.log", "fly/inputd.log",
     )
+    val sigsysOn = File(root, "fly/sigsys.on").exists()
     for (name in names) {
         val file = File(root, name)
         if (!file.isFile) continue
         out.append("\n--- ").append(name).append(" ---\n")
         val body = completeLines(file.readText())
-        val filtered = if (File(root, "fly/sigsys.on").exists()) body
+        val filtered = if (sigsysOn) body
         else body.lineSequence().filter { !it.contains("SIGSYS") }.joinToString("\n")
         out.append(filtered).append('\n')
+    }
+    if (sigsysOn) {
+        val file = File(root, "fly/sigsys.log")
+        if (file.isFile) {
+            out.append("\n--- fly/sigsys.log ---\n")
+            val lines = completeLines(file.readText()).lineSequence().toList()
+            out.append(lines.takeLast(200).joinToString("\n")).append('\n')
+        }
     }
     File(root, "fly/sigsys.snap").writeText(completeLines(File(root, "fly/sigsys.log").takeIf { it.isFile }?.readText() ?: "") + "\n")
     return out.toString()

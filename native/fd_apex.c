@@ -426,6 +426,7 @@ int fd_install_linker_config(const char *src, const char *root, char *err, size_
     fsync(fd);
     close(fd);
     if (rename(tmp, dst)) { unlink(tmp); return -1; }
+    chmod(dst, 0644);
     return 0;
 }
 
@@ -433,6 +434,7 @@ int fd_write_linker_config(const char *root, char *err, size_t err_len) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/linkerconfig", root);
     if (fd_mkdirs(path, err, err_len)) return -1;
+    chmod(path, 0755);
     char gen[1024];
     snprintf(gen, sizeof(gen), "%s/linkerconfig/ld.config.gen", root);
     FILE *f = fopen(gen, "w");

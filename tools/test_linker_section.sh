@@ -55,4 +55,48 @@ if ! grep -q 'libnativeloader.so =>' "$OUT"; then
   exit 1
 fi
 grep 'Using config section' "$ERR" | head -1
+# Fallback that must work even when ld.config.txt is absent and the linker
+# stays in the default namespace. qemu needs the bionic path to start linker64.
+CFG="$ROOT/linkerconfig/ld.config.txt"
+mv "$CFG" "$CFG.bak"
+restore_cfg() { mv "$CFG.bak" "$CFG"; }
+trap restore_cfg EXIT
+LD_PATH="/apex/com.android.runtime/lib64/bionic:/apex/com.android.runtime/lib64:/system/lib64:/system_ext/lib64:/product/lib64:/vendor/lib64:/odm/lib64"
+for d in "$ROOT"/apex/*/lib64; do
+  [ -d "$d" ] || continue
+  name=${d#"$ROOT"}
+  LD_PATH="$LD_PATH:$name"
+done
+qemu-aarch64 -L "$ROOT" \
+  -E LD_LIBRARY_PATH="$LD_PATH" \
+  "$LINKER" --list /system/bin/surfaceflinger >"$OUT" 2>"$ERR" || true
+if ! grep -q 'libdisplayconfig.system.qti.so =>' "$OUT"; then
+  echo "LD_LIBRARY_PATH fallback did not resolve libdisplayconfig.system.qti.so" >&2
+  cat "$ERR" >&2
+  exit 1
+fi
+qemu-aarch64 -L "$ROOT" \
+  -E LD_LIBRARY_PATH="$LD_PATH" \
+  "$LINKER" --list /system/bin/bootanimation >"$OUT" 2>"$ERR" || true
+if ! grep -q 'libandroidicu.so =>' "$OUT"; then
+  echo "LD_LIBRARY_PATH fallback did not resolve libandroidicu.so" >&2
+  cat "$ERR" >&2
+  exit 1
+fi
+qemu-aarch64 -L "$ROOT" \
+  -E LD_LIBRARY_PATH="$LD_PATH" \
+  "$LINKER" --list /system/bin/app_process64 >"$OUT" 2>"$ERR" || true
+if ! grep -q 'libnativeloader.so =>' "$OUT"; then
+  echo "LD_LIBRARY_PATH fallback did not resolve libnativeloader.so" >&2
+  cat "$ERR" >&2
+  exit 1
+fi
+restore_cfg
+trap - EXIT
+test -r "$ROOT/linkerconfig/ld.config.txt"
+mode=$(stat -c %a "$ROOT/linkerconfig/ld.config.txt")
+case "$mode" in
+  *4|*5|*6|*7) ;;
+  *) echo "ld.config.txt is not world-readable: $mode" >&2; exit 1 ;;
+esac
 echo "linker section host test ok"

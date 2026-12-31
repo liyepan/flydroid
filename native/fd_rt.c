@@ -781,6 +781,20 @@ static long ashmem_ioctl_raw(int fd, unsigned long req, unsigned long arg) {
     return 0;
 }
 
+static void log_linkerconfig_op(const char *op, const char *guest, const char *host, long rc) {
+    int hit = guest && !strncmp(guest, "/linkerconfig", 13);
+    if (!hit && host && strstr(host, "/linkerconfig")) hit = 1;
+    if (!hit) return;
+    char path[640];
+    snprintf(path, sizeof(path), "%s/fly/linkerconfig-open.log", g_root);
+    long fd = raw6(NR_openat, AT_FDCWD, (long)path, O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0644, 0, 0);
+    if (fd < 0) return;
+    char line[768];
+    int n = snprintf(line, sizeof(line), "%s %s -> %s rc=%ld\n", op, guest, host ? host : "", rc);
+    if (n > 0) raw6(NR_write, fd, (long)line, n, 0, 0, 0);
+    raw6(NR_close, fd, 0, 0, 0, 0, 0);
+}
+
 static long handle_open_path(int dirfd, const char *path, int flags, int mode) {
     if (path && path[0] == '/' && is_binder_path(path)) {
         int fd = fd_binder_open(g_root, path);
@@ -790,7 +804,9 @@ static long handle_open_path(int dirfd, const char *path, int flags, int mode) {
     if (path && path[0] == '/' && selinux_attr_path(path)) return open_selinux(path);
     char real[1024];
     guest_path(path, real, sizeof(real));
-    return raw6(NR_openat, dirfd, (long)real, flags, mode, 0, 0);
+    long rc = raw6(NR_openat, dirfd, (long)real, flags, mode, 0, 0);
+    log_linkerconfig_op("open", path, real, rc);
+    return rc;
 }
 
 static long dispatch(long nr, long *a) {
@@ -808,14 +824,20 @@ static long dispatch(long nr, long *a) {
 #endif
     case NR_openat:
         return handle_open_path((int)a[0], (const char *)a[1], (int)a[2], (int)a[3]);
-    case NR_faccessat:
+    case NR_faccessat: {
         if (selinux_attr_path((const char *)a[1])) return 0;
         guest_path((const char *)a[1], real, sizeof(real));
-        return raw6(NR_faccessat, a[0], (long)real, a[2], a[3], 0, 0);
-    case NR_faccessat2:
+        long rc = raw6(NR_faccessat, a[0], (long)real, a[2], a[3], 0, 0);
+        log_linkerconfig_op("access", (const char *)a[1], real, rc);
+        return rc;
+    }
+    case NR_faccessat2: {
         guest_path((const char *)a[1], real, sizeof(real));
-        return raw6(NR_faccessat2, a[0], (long)real, a[2], a[3], 0, 0);
-    case NR_newfstatat:
+        long rc = raw6(NR_faccessat2, a[0], (long)real, a[2], a[3], 0, 0);
+        log_linkerconfig_op("access", (const char *)a[1], real, rc);
+        return rc;
+    }
+    case NR_newfstatat: {
         if (selinux_attr_path((const char *)a[1]) && a[2]) {
             struct stat *st = (struct stat *)a[2];
             memset(st, 0, sizeof(*st));
@@ -824,10 +846,16 @@ static long dispatch(long nr, long *a) {
             return 0;
         }
         guest_path((const char *)a[1], real, sizeof(real));
-        return raw6(NR_newfstatat, a[0], (long)real, a[2], a[3], 0, 0);
-    case NR_statx:
+        long rc = raw6(NR_newfstatat, a[0], (long)real, a[2], a[3], 0, 0);
+        log_linkerconfig_op("stat", (const char *)a[1], real, rc);
+        return rc;
+    }
+    case NR_statx: {
         guest_path((const char *)a[1], real, sizeof(real));
-        return raw6(NR_statx, a[0], (long)real, a[2], a[3], a[4], 0);
+        long rc = raw6(NR_statx, a[0], (long)real, a[2], a[3], a[4], 0);
+        log_linkerconfig_op("stat", (const char *)a[1], real, rc);
+        return rc;
+    }
     case NR_openat2: {
         const uint64_t *how = (const uint64_t *)a[2];
         int flags = how ? (int)how[0] : 0;
@@ -1124,9 +1152,12 @@ static long dispatch(long nr, long *a) {
         if (asprintf(&env_native, "FLYDROID_NATIVE=%s", g_native) < 0) return -ENOMEM;
         const char *cfg = getenv("LD_CONFIG_FILE");
         if (asprintf(&env_lib, "FLYUNUSED=1") < 0) return -ENOMEM;
-        if (asprintf(&env_cfg, "LD_CONFIG_FILE=%s", cfg ? cfg : "") < 0) return -ENOMEM;
+        if (asprintf(&env_cfg, "LD_CONFIG_FILE=%s", cfg && cfg[0] ? cfg : "/linkerconfig/ld.config.txt") < 0) return -ENOMEM;
+        char *env_ld = (char *)"FLYUNUSED_LD=1";
+        const char *ldp = getenv("LD_LIBRARY_PATH");
+        if (ldp && ldp[0] && asprintf(&env_ld, "LD_LIBRARY_PATH=%s", ldp) < 0) return -ENOMEM;
         char *envp[] = {
-            env_root, env_allow, env_native, env_lib, env_cfg,
+            env_root, env_allow, env_native, env_lib, env_cfg, env_ld,
             (char *)"LD_PRELOAD=/fly/lib/libfd_hook.so",
             (char *)"PATH=/system/bin:/vendor/bin",
             (char *)"ANDROID_ROOT=/system",
@@ -1282,9 +1313,9 @@ static void save_guest_regs(ucontext_t *uc) {
 }
 
 static void postmortem(int sig, siginfo_t *info, void *uctx) {
-    (void)info; (void)uctx;
-    char line[80];
-    int n = snprintf(line, sizeof(line), "postmortem signal %d\n", sig);
+    (void)uctx;
+    char line[96];
+    int n = snprintf(line, sizeof(line), "postmortem signal %d addr %p\n", sig, info ? info->si_addr : NULL);
     if (n > 0) log_line(line, n);
     raw6(NR_rt_sigaction, sig, 0, 0, 8, 0, 0);
     raw6(NR_kill, raw6(NR_getpid, 0, 0, 0, 0, 0, 0), sig, 0, 0, 0, 0);
@@ -1693,11 +1724,11 @@ int main(int argc, char **argv) {
     memcpy(sp, rnd, 16);
     uint64_t at_random = (uint64_t)sp;
 
-    char envbuf[12][768];
+    char envbuf[13][4096];
     snprintf(envbuf[0], sizeof(envbuf[0]), "PATH=/system/bin:/vendor/bin");
     snprintf(envbuf[1], sizeof(envbuf[1]), "ANDROID_ROOT=/system");
     snprintf(envbuf[2], sizeof(envbuf[2]), "ANDROID_DATA=/data");
-    snprintf(envbuf[3], sizeof(envbuf[3]), "LD_CONFIG_FILE=%s/linkerconfig/ld.config.txt", g_root);
+    snprintf(envbuf[3], sizeof(envbuf[3]), "LD_CONFIG_FILE=/linkerconfig/ld.config.txt");
     snprintf(envbuf[4], sizeof(envbuf[4]), "FLYUNUSED=1");
     snprintf(envbuf[5], sizeof(envbuf[5]), "FLYDROID_ROOT=%s", g_root);
     snprintf(envbuf[6], sizeof(envbuf[6]), "ANDROID_ART_ROOT=/apex/com.android.art");
@@ -1710,8 +1741,13 @@ int main(int argc, char **argv) {
         envc++;
     }
     const char *ld_debug = getenv("LD_DEBUG");
-    if (ld_debug && ld_debug[0] && envc < 12) {
+    if (ld_debug && ld_debug[0] && envc < 13) {
         snprintf(envbuf[envc], sizeof(envbuf[envc]), "LD_DEBUG=%s", ld_debug);
+        envc++;
+    }
+    const char *ld_path = getenv("LD_LIBRARY_PATH");
+    if (ld_path && ld_path[0] && envc < 13) {
+        snprintf(envbuf[envc], sizeof(envbuf[envc]), "LD_LIBRARY_PATH=%s", ld_path);
         envc++;
     }
     /* Guest path, redirected to nativeLibraryDir. A host /data/app path would be
@@ -1720,7 +1756,7 @@ int main(int argc, char **argv) {
     const char *hook = getenv("FLYDROID_HOOK");
     if (hook && hook[0]) snprintf(preload, sizeof(preload), "LD_PRELOAD=%s", hook);
     else snprintf(preload, sizeof(preload), "LD_PRELOAD=/fly/lib/libfd_hook.so");
-    uint64_t env_ptr[14];
+    uint64_t env_ptr[16];
     size_t plen = strlen(preload) + 1;
     sp -= plen;
     memcpy(sp, preload, plen);
