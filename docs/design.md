@@ -16,8 +16,8 @@
 1. 固件只解到应用 `filesDir`。打开该目录一次得到 dirfd，之后只用 `mkdirat`、`openat`、`symlinkat`。不解析、不替换 `filesDir` 及其以上的路径。`/data/user/0` 在这台机器上是符号链接，或要经过符号链接才能到达，应用不能改它。
 2. 访客里的绝对符号链接按原样保存，不解引用。运行时在打开文件前，把 `/system`、`/apex` 这类路径解析到访客根目录内部，避免内核跟到宿主根目录。
 3. 每个访客进程由 `fd_rt` 装入 ELF 和 linker，再用 seccomp 把路径、uid、mount、exec 等调用转到运行时。这是未 root 应用里能稳定做到的拦截方式。
-4. binder 使用进程间的用户态代理，不打开宿主 `/dev/binder`。ashmem 需求后续用 `memfd` 承接。
-5. 画面先画到软件帧缓冲，再交给应用显示。Adreno 830 不能直接使用固件里的 Adreno 750 驱动。宿主 GLES 直通要等合成器真正起来之后再接。
+4. binder 使用进程间的用户态代理，不打开宿主 `/dev/binder`。ashmem 用 `memfd` 承接，并处理 SET_SIZE / GET_SIZE。
+5. 画面先画到按应用分辨率建立的软件帧缓冲。虚拟 composer 保住这块缓冲。开机动画帧由应用解码后写入同一缓冲。Adreno 830 不能直接使用固件里的 Adreno 750 驱动。
 
 ## 为什么不直接复用那些项目的代码
 

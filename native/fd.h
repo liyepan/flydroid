@@ -37,8 +37,10 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
 int fd_boot_status(const char *root, char *buf, size_t buf_len);
 void fd_boot_stop(const char *root);
 
+int fd_set_display(const char *root, int w, int h, int density);
 int fd_fb_info(const char *root, int *w, int *h, int *stride);
 int fd_fb_copy(const char *root, void *dst, size_t dst_len);
+int fd_fb_write(const char *root, int w, int h, const void *rgba, size_t len);
 int fd_touch(const char *root, int action, int x, int y, int id);
 
 #ifdef __cplusplus

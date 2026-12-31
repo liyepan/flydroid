@@ -23,7 +23,7 @@ flydroid 是一个普通 Android 应用。它在应用自己的进程空间里�
 
 这台固件的 OTA 是 A/B `payload.bin`，没有单独的 `super.img`。启动需要的分区是 `system`、`system_ext`、`product`、`vendor`、`odm`。当前样本里 `odm` 是 EROFS。
 
-访客原来的 Adreno 750 图形驱动不能直接用在 Adreno 830 上。这一版先走软件帧缓冲，把启动阶段画到屏幕上。Turnip/Mesa 硬件路径还没有接进合成器。
+访客原来的 Adreno 750 图形驱动不能直接用在 Adreno 830 上。这一版用软件帧缓冲显示 Flyme 开机动画，分辨率跟应用窗口一致。Turnip/Mesa 硬件路径还没有接进合成器。
 
 ## 构建
 
@@ -73,8 +73,8 @@ make
 - 展开 EROFS（含 LZ4、0 填充和超过 4 GB 的元数据偏移）
 - 展开 APEX 里的 ext4 payload，包括带空洞和多层 extent 的文件
 - 运行时加载动态程序，伪装 uid 0，改写访客路径，并在沙箱内解析绝对符号链接
-- 启动隔离 Binder 代理
-- 应用界面：下载或导入固件、展开、启动、显示帧缓冲、记录触摸
+- 启动隔离 Binder 代理、属性服务和最小启动链
+- 应用界面：下载或导入固件、展开、启动、显示开机动画、按服务显示运行或退出原因、记录触摸
 
 构建机上已经用这份固件核对过：`system` 展开结果与参考解包的文件集合一致，抽查文件内容一致。`qemu-aarch64` 能进入访客 linker，但这个 qemu 版本安装 seccomp 会返回 `Invalid argument`，因此主机上的路径改写没有生效，`servicemanager` 停在找不到 `libc.so`。
 

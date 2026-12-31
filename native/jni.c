@@ -56,6 +56,27 @@ Java_com_flydroid_app_Native_prepare(JNIEnv *env, jclass cls, jstring root) {
 }
 
 JNIEXPORT void JNICALL
+Java_com_flydroid_app_Native_setDisplay(JNIEnv *env, jclass cls, jstring root, jint w, jint h, jint density) {
+    (void)cls;
+    const char *r = (*env)->GetStringUTFChars(env, root, NULL);
+    fd_set_display(r, w, h, density);
+    (*env)->ReleaseStringUTFChars(env, root, r);
+}
+
+JNIEXPORT void JNICALL
+Java_com_flydroid_app_Native_blit(JNIEnv *env, jclass cls, jstring root, jint w, jint h, jbyteArray rgba) {
+    (void)cls;
+    const char *r = (*env)->GetStringUTFChars(env, root, NULL);
+    jsize n = rgba ? (*env)->GetArrayLength(env, rgba) : 0;
+    jbyte *px = rgba ? (*env)->GetByteArrayElements(env, rgba, NULL) : NULL;
+    if (px) {
+        fd_fb_write(r, w, h, px, (size_t)n);
+        (*env)->ReleaseByteArrayElements(env, rgba, px, JNI_ABORT);
+    }
+    (*env)->ReleaseStringUTFChars(env, root, r);
+}
+
+JNIEXPORT void JNICALL
 Java_com_flydroid_app_Native_boot(JNIEnv *env, jclass cls, jstring root, jstring runtime, jstring allow) {
     (void)cls;
     const char *r = (*env)->GetStringUTFChars(env, root, NULL);

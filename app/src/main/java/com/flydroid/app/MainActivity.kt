@@ -14,7 +14,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -67,8 +69,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import android.graphics.BitmapFactory
 import java.io.File
 import java.io.FileOutputStream
+import java.util.zip.ZipFile
 import kotlin.concurrent.thread
 
 class MainActivity : ComponentActivity() {
@@ -110,6 +114,7 @@ private fun FlydroidApp() {
         var logOpen by remember { mutableStateOf(true) }
         var settings by remember { mutableStateOf(false) }
         var guest by remember { mutableStateOf<Bitmap?>(null) }
+        var services by remember { mutableStateOf("") }
         val log = remember { mutableStateListOf("flydroid 已启动") }
         val main = remember { Handler(Looper.getMainLooper()) }
 
@@ -206,6 +211,10 @@ private fun FlydroidApp() {
                     val info = Native.fbInfo(root.absolutePath)
                     val px = Native.fbCopy(root.absolutePath)
                     if (info != null && px != null) guest = rgbaBitmap(info[0], info[1], px)
+                    val diag = Native.status(root.absolutePath)
+                    services = diag.lineSequence().filter { line ->
+                        line.contains("still running") || line.contains(" exit ") || line.contains(" signal ") || line.contains(" missing")
+                    }.take(20).joinToString("\n")
                 } catch (_: Exception) {
                 }
                 kotlinx.coroutines.delay(250)
@@ -262,8 +271,17 @@ private fun FlydroidApp() {
                                     File(info.sourceDir).parent?.let { add(it) }
                                     info.splitSourceDirs?.forEach { add(it) }
                                 }.joinToString(":")
+                                val dm = context.resources.displayMetrics
+                                Native.setDisplay(root.absolutePath, dm.widthPixels, dm.heightPixels, dm.densityDpi)
+                                thread(name = "bootanim") {
+                                    playBootAnimation(File(root, "system/media/bootanimation.zip"), dm.widthPixels, dm.heightPixels) { frame ->
+                                        Native.blit(root.absolutePath, frame.width, frame.height, bitmapRgba(frame))
+                                        main.post { guest = frame }
+                                    }
+                                }
                                 Native.boot(root.absolutePath, runtime.absolutePath, allow)
                                 val diag = Native.status(root.absolutePath)
+                                main.post { services = diag.lineSequence().take(20).joinToString("\n") }
                                 note(diag)
                                 val logFile = File(context.filesDir, "flydroid.log")
                                 logFile.appendText(diag + "\n")
@@ -276,7 +294,7 @@ private fun FlydroidApp() {
                                 } catch (e: Exception) {
                                     note("SELinux log unavailable: ${e.message}")
                                 }
-                                main.post { guest = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888) }
+                                if (guest == null) main.post { guest = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888) }
                             } catch (e: Exception) {
                                 note("启动失败：${e.message}")
                             } finally {
@@ -289,8 +307,8 @@ private fun FlydroidApp() {
                 ) { Text("启动访客系统") }
                 OutlinedButton(
                     onClick = {
-                        val logFile = File(context.filesDir, "flydroid.log")
-                        if (!logFile.exists()) logFile.writeText(log.joinToString("\n"))
+                        val logFile = File(context.filesDir, "flydroid-export.log")
+                        logFile.writeText(snapshotLogs(root, log.joinToString("\n")))
                         val uri = FileProvider.getUriForFile(context, context.packageName + ".files", logFile)
                         val send = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
@@ -302,6 +320,10 @@ private fun FlydroidApp() {
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("导出日志") }
 
+                if (services.isNotBlank()) {
+                    Text(services, fontFamily = FontFamily.Monospace)
+                }
+
                 guest?.let { bmp ->
                     Image(
                         bitmap = bmp.asImageBitmap(),
@@ -311,9 +333,18 @@ private fun FlydroidApp() {
                             .height(420.dp)
                             .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
                             .pointerInput(Unit) {
-                                detectTapGestures { offset ->
-                                    Native.touch(root.absolutePath, 0, offset.x.toInt(), offset.y.toInt(), 0)
-                                    Native.touch(root.absolutePath, 1, offset.x.toInt(), offset.y.toInt(), 0)
+                                awaitEachGesture {
+                                    val down = awaitFirstDown()
+                                    Native.touch(root.absolutePath, 0, down.position.x.toInt(), down.position.y.toInt(), 0)
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.first()
+                                        if (change.changedToUp()) {
+                                            Native.touch(root.absolutePath, 1, change.position.x.toInt(), change.position.y.toInt(), 0)
+                                            break
+                                        }
+                                        Native.touch(root.absolutePath, 2, change.position.x.toInt(), change.position.y.toInt(), 0)
+                                    }
                                 }
                             },
                     )
@@ -438,10 +469,82 @@ private fun dirSize(dir: File): Long {
     return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 }
 
+private fun playBootAnimation(zipFile: File, screenW: Int, screenH: Int, onFrame: (Bitmap) -> Unit) {
+    if (!zipFile.exists()) return
+    ZipFile(zipFile).use { zip ->
+        val desc = zip.getEntry("desc.txt") ?: return
+        val lines = zip.getInputStream(desc).bufferedReader().readLines()
+        val fps = lines.firstOrNull()?.trim()?.split(Regex("\\s+"))?.getOrNull(2)?.toIntOrNull() ?: 30
+        val delay = (1000L / fps.coerceAtLeast(1))
+        val parts = lines.drop(1).mapNotNull { line ->
+            val tok = line.trim().split(Regex("\\s+"))
+            if (tok.size >= 4 && tok[0] == "p") tok[3] else null
+        }
+        for (part in parts) {
+            val frames = zip.entries().toList()
+                .filter { it.name.startsWith("$part/") && it.name.endsWith(".png") }
+                .sortedBy { it.name }
+            val loops = if (part == parts.first()) 2 else 1
+            repeat(loops) {
+                for (entry in frames) {
+                    val bmp = zip.getInputStream(entry).use { BitmapFactory.decodeStream(it) } ?: continue
+                    val canvasBmp = Bitmap.createBitmap(screenW.coerceAtLeast(1), screenH.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                    val canvas = android.graphics.Canvas(canvasBmp)
+                    canvas.drawColor(android.graphics.Color.BLACK)
+                    val left = ((canvasBmp.width - bmp.width) / 2f)
+                    val top = ((canvasBmp.height - bmp.height) / 2f)
+                    canvas.drawBitmap(bmp, left, top, null)
+                    onFrame(canvasBmp)
+                    Thread.sleep(delay)
+                }
+            }
+        }
+    }
+}
+
 private fun formatSize(bytes: Long): String {
     if (bytes <= 0) return "—"
     val mb = bytes / (1024.0 * 1024.0)
     return if (mb >= 1024) String.format("%.2f GB", mb / 1024.0) else String.format("%.1f MB", mb)
+}
+
+private fun completeLines(text: String): String {
+    return if (text.endsWith("\n")) text else text.substringBeforeLast('\n', "")
+}
+
+private fun snapshotLogs(root: File, uiLog: String): String {
+    val out = StringBuilder()
+    out.append(uiLog).append('\n')
+    val names = listOf(
+        "fly/services.txt", "fly/diag.log", "fly/boot.log", "fly/sigsys.log",
+        "fly/props.log", "fly/servicemanager.log", "fly/hwservicemanager.log",
+        "fly/vndservicemanager.log", "fly/surfaceflinger.log", "fly/zygote.log",
+        "fly/bootanimation.log", "fly/composer-virt.log", "fly/inputd.log",
+    )
+    for (name in names) {
+        val file = File(root, name)
+        if (!file.isFile) continue
+        out.append("\n--- ").append(name).append(" ---\n")
+        out.append(completeLines(file.readText())).append('\n')
+    }
+    File(root, "fly/sigsys.snap").writeText(completeLines(File(root, "fly/sigsys.log").takeIf { it.isFile }?.readText() ?: "") + "\n")
+    return out.toString()
+}
+
+private fun bitmapRgba(bmp: Bitmap): ByteArray {
+    val w = bmp.width
+    val h = bmp.height
+    val argb = IntArray(w * h)
+    bmp.getPixels(argb, 0, w, 0, 0, w, h)
+    val out = ByteArray(w * h * 4)
+    var p = 0
+    for (c in argb) {
+        out[p++] = ((c shr 16) and 0xff).toByte()
+        out[p++] = ((c shr 8) and 0xff).toByte()
+        out[p++] = (c and 0xff).toByte()
+        out[p++] = ((c shr 24) and 0xff).toByte()
+    }
+    return out
 }
 
 private fun rgbaBitmap(w: Int, h: Int, px: ByteArray): Bitmap {

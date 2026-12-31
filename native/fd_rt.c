@@ -7,6 +7,8 @@
  */
 #define _GNU_SOURCE
 #include "fd_binder.h"
+#include "fd_display.h"
+#include "fd_props.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -536,7 +538,7 @@ static void guest_path(const char *in, char *out, size_t out_len) {
     if (redirect_fly_lib(in, out, out_len)) return;
     /* Host character devices. The guest copies under root/dev are empty files. */
     if (!strcmp(in, "/dev/null") || !strcmp(in, "/dev/zero") || !strcmp(in, "/dev/urandom")
-        || !strcmp(in, "/dev/random") || !strcmp(in, "/dev/ashmem")) {
+        || !strcmp(in, "/dev/random")) {
         snprintf(out, out_len, "%s", in);
         return;
     }
@@ -564,11 +566,73 @@ static int is_binder_path(const char *p) {
         || !strcmp(p, "/dev/binderfs/binder"));
 }
 
+#define ASHMEM_MAX 64
+static int g_ash_fd[ASHMEM_MAX];
+static size_t g_ash_sz[ASHMEM_MAX];
+static char g_ash_nm[ASHMEM_MAX][64];
+static int g_ash_ready;
+
+static void ashmem_init(void) {
+    if (g_ash_ready) return;
+    for (int i = 0; i < ASHMEM_MAX; i++) g_ash_fd[i] = -1;
+    g_ash_ready = 1;
+}
+
+static int ashmem_slot_raw(int fd) {
+    ashmem_init();
+    for (int i = 0; i < ASHMEM_MAX; i++) if (g_ash_fd[i] == fd) return i;
+    return -1;
+}
+
+static int ashmem_is_fd(int fd) { return ashmem_slot_raw(fd) >= 0; }
+
+static void ashmem_forget(int fd) {
+    int slot = ashmem_slot_raw(fd);
+    if (slot >= 0) g_ash_fd[slot] = -1;
+}
+
+static long ashmem_open_raw(void) {
+    ashmem_init();
+    long fd = raw6(NR_memfd_create, (long)"flydroid-ashmem", 0, 0, 0, 0, 0);
+    if (fd < 0) return fd;
+    for (int i = 0; i < ASHMEM_MAX; i++) {
+        if (g_ash_fd[i] < 0) {
+            g_ash_fd[i] = (int)fd;
+            g_ash_sz[i] = 0;
+            g_ash_nm[i][0] = 0;
+            break;
+        }
+    }
+    return fd;
+}
+
+static long ashmem_ioctl_raw(int fd, unsigned long req, unsigned long arg) {
+    int slot = ashmem_slot_raw(fd);
+    if (slot < 0) return -1;
+    unsigned nr = (unsigned)(req & 0xff);
+    if (nr == 1 && arg) {
+        snprintf(g_ash_nm[slot], sizeof(g_ash_nm[slot]), "%s", (char *)arg);
+        return 0;
+    }
+    if (nr == 2 && arg) {
+        snprintf((char *)arg, 256, "%s", g_ash_nm[slot]);
+        return 0;
+    }
+    if (nr == 3) {
+        if (ftruncate(fd, (off_t)arg)) return -errno;
+        g_ash_sz[slot] = (size_t)arg;
+        return 0;
+    }
+    if (nr == 4) return (long)g_ash_sz[slot];
+    return 0;
+}
+
 static long handle_open_path(int dirfd, const char *path, int flags, int mode) {
     if (path && path[0] == '/' && is_binder_path(path)) {
         int fd = fd_binder_open(g_root, path);
         return fd < 0 ? -ENOENT : fd;
     }
+    if (path && !strcmp(path, "/dev/ashmem")) return ashmem_open_raw();
     if (path && path[0] == '/' && selinux_attr_path(path)) return open_selinux(path);
     char real[1024];
     guest_path(path, real, sizeof(real));
@@ -638,6 +702,7 @@ static long dispatch(long nr, long *a) {
     }
     case NR_ioctl:
         if (fd_binder_is_fd((int)a[0])) return fd_binder_ioctl((int)a[0], (unsigned long)a[1], (unsigned long)a[2]);
+        if (ashmem_is_fd((int)a[0])) return ashmem_ioctl_raw((int)a[0], (unsigned long)a[1], (unsigned long)a[2]);
         return raw6(NR_ioctl, a[0], a[1], a[2], 0, 0, 0);
     case NR_mmap: {
         int fd = (int)a[4];
@@ -653,6 +718,7 @@ static long dispatch(long nr, long *a) {
             fd_binder_close((int)a[0]);
             return 0;
         }
+        ashmem_forget((int)a[0]);
         return raw6(NR_close, a[0], 0, 0, 0, 0, 0);
     case NR_mount:
     case NR_umount2:
@@ -1327,6 +1393,9 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(argv[2], "--binderd")) return fd_binderd_main(g_root);
+    if (!strcmp(argv[2], "--props")) return fd_props_serve(g_root);
+    if (!strcmp(argv[2], "--composer")) return fd_composer_serve(g_root);
+    if (!strcmp(argv[2], "--inputd")) return fd_inputd_serve(g_root);
     if (!strcmp(argv[2], "--probe")) return run_probe(g_root);
     if (!strcmp(argv[2], "--selftest")) {
         if (install_seccomp()) {
@@ -1405,7 +1474,7 @@ int main(int argc, char **argv) {
     memcpy(sp, rnd, 16);
     uint64_t at_random = (uint64_t)sp;
 
-    char envbuf[6][768];
+    char envbuf[10][768];
     snprintf(envbuf[0], sizeof(envbuf[0]), "PATH=/system/bin:/vendor/bin");
     snprintf(envbuf[1], sizeof(envbuf[1]), "ANDROID_ROOT=/system");
     snprintf(envbuf[2], sizeof(envbuf[2]), "ANDROID_DATA=/data");
@@ -1414,18 +1483,27 @@ int main(int argc, char **argv) {
              g_root, g_root, g_root, g_root, g_root, g_root, g_root);
     snprintf(envbuf[4], sizeof(envbuf[4]), "LD_CONFIG_FILE=%s/linkerconfig/ld.config.txt", g_root);
     snprintf(envbuf[5], sizeof(envbuf[5]), "FLYDROID_ROOT=%s", g_root);
+    snprintf(envbuf[6], sizeof(envbuf[6]), "ANDROID_ART_ROOT=/apex/com.android.art");
+    snprintf(envbuf[7], sizeof(envbuf[7]), "ANDROID_I18N_ROOT=/apex/com.android.i18n");
+    snprintf(envbuf[8], sizeof(envbuf[8]), "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata");
+    const char *zsock = getenv("ANDROID_SOCKET_zygote");
+    int envc = 9;
+    if (zsock && zsock[0]) {
+        snprintf(envbuf[9], sizeof(envbuf[9]), "ANDROID_SOCKET_zygote=%s", zsock);
+        envc = 10;
+    }
     /* Guest path, redirected to nativeLibraryDir. A host /data/app path would be
      * rewritten into the guest root and the linker would not find the library. */
     char preload[640];
     const char *hook = getenv("FLYDROID_HOOK");
     if (hook && hook[0]) snprintf(preload, sizeof(preload), "LD_PRELOAD=%s", hook);
     else snprintf(preload, sizeof(preload), "LD_PRELOAD=/fly/lib/libfd_hook.so");
-    uint64_t env_ptr[8];
+    uint64_t env_ptr[12];
     size_t plen = strlen(preload) + 1;
     sp -= plen;
     memcpy(sp, preload, plen);
-    env_ptr[6] = (uint64_t)sp;
-    for (int i = 5; i >= 0; i--) {
+    env_ptr[envc] = (uint64_t)sp;
+    for (int i = envc - 1; i >= 0; i--) {
         size_t len = strlen(envbuf[i]) + 1;
         sp -= len;
         memcpy(sp, envbuf[i], len);
@@ -1452,14 +1530,15 @@ int main(int argc, char **argv) {
         0, 0
     };
     int auxc = (int)(sizeof(aux) / sizeof(aux[0]));
-    size_t words = 1 + (size_t)gargc + 1 + 7 + 1 + (size_t)auxc;
+    size_t words = 1 + (size_t)gargc + 1 + (size_t)envc + 1 + 1 + (size_t)auxc;
     sp -= words * 8 + 64;
     sp = (uint8_t *)((uintptr_t)sp & ~0xfull);
     uint64_t *w = (uint64_t *)sp;
     *w++ = (uint64_t)gargc;
     for (int i = 0; i < gargc; i++) *w++ = argv_ptr[i];
     *w++ = 0;
-    for (int i = 0; i < 7; i++) *w++ = env_ptr[i];
+    for (int i = 0; i < envc; i++) *w++ = env_ptr[i];
+    *w++ = env_ptr[envc];
     *w++ = 0;
     for (int i = 0; i < auxc; i++) *w++ = aux[i];
 

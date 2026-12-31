@@ -14,6 +14,8 @@ add_library(flydroid SHARED
     ${NATIVE}/fd_lz4.c
     ${NATIVE}/fd_fs.c
     ${NATIVE}/fd_boot.c
+    ${NATIVE}/fd_props.c
+    ${NATIVE}/fd_display.c
     ${XZ}/linux/lib/xz/xz_crc32.c
     ${XZ}/linux/lib/xz/xz_dec_stream.c
     ${XZ}/linux/lib/xz/xz_dec_lzma2.c
@@ -37,6 +39,7 @@ target_compile_options(flydroid PRIVATE -O2 -Wall)
 add_library(fd_hook SHARED
     ${NATIVE}/fd_hook.c
     ${NATIVE}/fd_binder.c
+    ${NATIVE}/fd_props.c
 )
 target_include_directories(fd_hook PRIVATE ${NATIVE})
 target_link_libraries(fd_hook dl)
@@ -45,6 +48,8 @@ target_compile_options(fd_hook PRIVATE -O2 -Wall)
 add_executable(fd_rt
     ${NATIVE}/fd_rt.c
     ${NATIVE}/fd_binder.c
+    ${NATIVE}/fd_props.c
+    ${NATIVE}/fd_display.c
 )
 target_include_directories(fd_rt PRIVATE ${NATIVE})
 target_link_libraries(fd_rt log)

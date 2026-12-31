@@ -3,11 +3,13 @@
  */
 #define _GNU_SOURCE
 #include "fd_binder.h"
+#include "fd_props.h"
 
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +17,57 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#define ASHMEM_MAX 64
+static int g_ashmem_fd[ASHMEM_MAX];
+static size_t g_ashmem_sz[ASHMEM_MAX];
+static char g_ashmem_nm[ASHMEM_MAX][64];
+static int g_ashmem_ready;
+
+static void ashmem_ready(void) {
+    if (g_ashmem_ready) return;
+    for (int i = 0; i < ASHMEM_MAX; i++) g_ashmem_fd[i] = -1;
+    g_ashmem_ready = 1;
+}
+
+static int ashmem_slot(int fd) {
+    ashmem_ready();
+    for (int i = 0; i < ASHMEM_MAX; i++) if (g_ashmem_fd[i] == fd) return i;
+    return -1;
+}
+
+static int ashmem_open(void) {
+    ashmem_ready();
+    int fd = (int)syscall(SYS_memfd_create, "flydroid-ashmem", 0);
+    if (fd < 0) return -1;
+    for (int i = 0; i < ASHMEM_MAX; i++) {
+        if (g_ashmem_fd[i] < 0) {
+            g_ashmem_fd[i] = fd;
+            g_ashmem_sz[i] = 0;
+            g_ashmem_nm[i][0] = 0;
+            return fd;
+        }
+    }
+    return fd;
+}
+
+static int ashmem_ioctl(int fd, unsigned long req, void *arg) {
+    int slot = ashmem_slot(fd);
+    if (slot < 0) return -1;
+    unsigned nr = req & 0xff;
+    if (nr == 1 && arg) { snprintf(g_ashmem_nm[slot], sizeof(g_ashmem_nm[slot]), "%s", (char *)arg); return 0; }
+    if (nr == 2 && arg) { snprintf((char *)arg, 256, "%s", g_ashmem_nm[slot]); return 0; }
+    if (nr == 3) {
+        size_t sz = (size_t)(uintptr_t)arg;
+        if (ftruncate(fd, (off_t)sz)) return -1;
+        g_ashmem_sz[slot] = sz;
+        return 0;
+    }
+    if (nr == 4) return (int)g_ashmem_sz[slot];
+    return 0;
+}
 
 static char g_root[512];
 static char g_native[512];
@@ -55,6 +107,7 @@ __attribute__((constructor)) static void init_root(void) {
     const char *r = getenv("FLYDROID_ROOT");
     if (r) snprintf(g_root, sizeof(g_root), "%s", r);
     load_allow();
+    if (g_root[0]) fd_props_load(g_root);
     /* Linker has started. Put our SIGSYS handler back if the guest replaced it. */
     void (*reinstall)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "fd_reinstall_sigsys");
     if (reinstall) reinstall();
@@ -165,6 +218,7 @@ int open(const char *path, int flags, ...) {
         if (fd < 0) { errno = ENOENT; return -1; }
         return fd;
     }
+    if (path && !strcmp(path, "/dev/ashmem")) return ashmem_open();
     char real[1280];
     rewrite(path, real, sizeof(real));
     return real_open(real, flags, mode);
@@ -185,6 +239,7 @@ int openat(int dirfd, const char *path, int flags, ...) {
         if (fd < 0) { errno = ENOENT; return -1; }
         return fd;
     }
+    if (path && !strcmp(path, "/dev/ashmem")) return ashmem_open();
     char real[1280];
     if (path && path[0] == '/') rewrite(path, real, sizeof(real));
     else snprintf(real, sizeof(real), "%s", path ? path : "");
@@ -199,6 +254,7 @@ int ioctl(int fd, int req, ...) {
     void *arg = va_arg(ap, void *);
     va_end(ap);
     if (fd_binder_is_fd(fd)) return (int)fd_binder_ioctl(fd, (unsigned long)req, (unsigned long)arg);
+    if (ashmem_slot(fd) >= 0) return ashmem_ioctl(fd, (unsigned long)req, arg);
     return real_ioctl(fd, req, arg);
 }
 
@@ -216,5 +272,44 @@ int close(int fd) {
         fd_binder_close(fd);
         return 0;
     }
+    int slot = ashmem_slot(fd);
+    if (slot >= 0) g_ashmem_fd[slot] = -1;
     return real_close(fd);
 }
+
+struct prop_info;
+
+int __system_property_get(const char *name, char *value) {
+    const char *v = fd_props_get(name);
+    if (!v) {
+        if (value) value[0] = 0;
+        return 0;
+    }
+    size_t n = strlen(v);
+    if (value) {
+        memcpy(value, v, n + 1);
+    }
+    return (int)n;
+}
+
+const struct prop_info *__system_property_find(const char *name) {
+    const fd_prop *p = fd_props_find(name);
+    return p ? (const struct prop_info *)p : NULL;
+}
+
+void __system_property_read_callback(const struct prop_info *pi,
+                                    void (*callback)(void *, const char *, const char *, uint32_t),
+                                    void *cookie) {
+    if (!pi || !callback) return;
+    const fd_prop *p = (const fd_prop *)pi;
+    callback(cookie, p->name, p->value, 1);
+}
+
+int __system_property_read(const struct prop_info *pi, char *name, char *value) {
+    if (!pi) return 0;
+    const fd_prop *p = (const fd_prop *)pi;
+    if (name) snprintf(name, 96, "%s", p->name);
+    if (value) snprintf(value, 384, "%s", p->value);
+    return (int)strlen(p->value);
+}
+

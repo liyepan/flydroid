@@ -1,6 +1,8 @@
 /* Guest preparation, boot sequence, software framebuffer. SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include "fd.h"
+#include "fd_display.h"
+#include "fd_props.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -9,12 +11,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define FB_W 1080
-#define FB_H 1920
+#define FB_W_MAX 2160
+#define FB_H_MAX 3840
+
+static pid_t spawn_argv(const char *runtime, const char *root, char **gargv, const char *log_name, int sockfd);
+static void snapshot_sigsys(const char *root);
 
 static void set_status(const char *root, const char *text) {
     char path[1024];
@@ -99,9 +106,12 @@ static const uint8_t FONT[59][8] = {
     {0xfe,0xcc,0x18,0x30,0x60,0xc6,0xfe,0},
 };
 
+static int g_fb_w = 1080;
+static int g_fb_h = 1920;
+
 static void put_px(uint8_t *fb, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
-    if (x < 0 || y < 0 || x >= FB_W || y >= FB_H) return;
-    uint8_t *p = fb + ((size_t)y * FB_W + (size_t)x) * 4;
+    if (x < 0 || y < 0 || x >= g_fb_w || y >= g_fb_h) return;
+    uint8_t *p = fb + ((size_t)y * (size_t)g_fb_w + (size_t)x) * 4;
     p[0] = r; p[1] = g; p[2] = b; p[3] = 255;
 }
 
@@ -134,12 +144,13 @@ static void paint_status(const char *root) {
         if (n > 0) st[n] = 0;
         close(fd);
     }
-    size_t bytes = (size_t)FB_W * FB_H * 4;
+    fd_display_size(root, &g_fb_w, &g_fb_h, NULL);
+    size_t bytes = (size_t)g_fb_w * (size_t)g_fb_h * 4;
     uint8_t *fb = calloc(1, bytes);
     if (!fb) return;
-    for (int y = 0; y < FB_H; y++) {
-        for (int x = 0; x < FB_W; x++) {
-            uint8_t *p = fb + ((size_t)y * FB_W + (size_t)x) * 4;
+    for (int y = 0; y < g_fb_h; y++) {
+        for (int x = 0; x < g_fb_w; x++) {
+            uint8_t *p = fb + ((size_t)y * (size_t)g_fb_w + (size_t)x) * 4;
             p[0] = (uint8_t)(12 + y / 40);
             p[1] = (uint8_t)(18 + x / 50);
             p[2] = 36;
@@ -152,18 +163,11 @@ static void paint_status(const char *root) {
     char *save = NULL;
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", st);
-    for (char *line = strtok_r(tmp, "\n", &save); line && y < FB_H - 40; line = strtok_r(NULL, "\n", &save)) {
+    for (char *line = strtok_r(tmp, "\n", &save); line && y < g_fb_h - 40; line = strtok_r(NULL, "\n", &save)) {
         draw_text(fb, 48, y, line, 3);
         y += 40;
     }
-    snprintf(path, sizeof(path), "%s/fly/fb.rgba", root);
-    fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd >= 0) {
-        uint32_t hdr[4] = { 0x46444246u, FB_W, FB_H, FB_W * 4 };
-        write(fd, hdr, sizeof(hdr));
-        write(fd, fb, bytes);
-        close(fd);
-    }
+    fd_fb_write(root, g_fb_w, g_fb_h, fb, bytes);
     free(fb);
 }
 
@@ -300,6 +304,33 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
     write_file(path, "");
     snprintf(path, sizeof(path), "%s/dev/socket", root);
     if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
+    snprintf(path, sizeof(path), "%s/fly/property_contexts", root);
+    {
+        char plat[1024];
+        snprintf(plat, sizeof(plat), "%s/system/etc/selinux/plat_property_contexts", root);
+        FILE *in = fopen(plat, "r");
+        if (in) {
+            FILE *out = fopen(path, "w");
+            if (out) {
+                char line[512];
+                while (fgets(line, sizeof(line), in)) fputs(line, out);
+                fclose(out);
+            }
+            fclose(in);
+        } else {
+            write_file(path, "ro.  u:object_r:system_prop:s0\n*\tu:object_r:default_prop:s0\n");
+        }
+    }
+    fd_props_load(root);
+    {
+        char dens[64];
+        int dw = 0, dh = 0, dd = 0;
+        fd_display_size(root, &dw, &dh, &dd);
+        snprintf(dens, sizeof(dens), "%d", dd);
+        fd_props_set("ro.sf.lcd_density", dens);
+        snprintf(dens, sizeof(dens), "%dx%d", dw, dh);
+        fd_props_set("ro.flydroid.display", dens);
+    }
     snprintf(path, sizeof(path), "%s/apex", root);
     if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
     if (activate_apex_dir(root, "system/apex", err, err_len)) { fd_sandbox_end(); return -1; }
@@ -364,6 +395,11 @@ static void diag_tail(const char *root, const char *log_name) {
 }
 
 static pid_t spawn_rt(const char *runtime, const char *root, const char *prog, const char *log_name) {
+    char *argv[] = { (char *)prog, NULL };
+    return spawn_argv(runtime, root, argv, log_name, -1);
+}
+
+static pid_t spawn_argv(const char *runtime, const char *root, char **gargv, const char *log_name, int sockfd) {
     pid_t pid = fork();
     if (pid != 0) return pid;
     char logp[1024];
@@ -374,8 +410,18 @@ static pid_t spawn_rt(const char *runtime, const char *root, const char *prog, c
         dup2(fd, 2);
         close(fd);
     }
+    if (sockfd >= 0) {
+        dup2(sockfd, 3);
+        setenv("ANDROID_SOCKET_zygote", "3", 1);
+    }
+    char *argv[16];
+    int n = 0;
+    argv[n++] = (char *)runtime;
+    argv[n++] = (char *)root;
+    for (int i = 0; gargv[i] && n < 15; i++) argv[n++] = gargv[i];
+    argv[n] = NULL;
     /* Runtime lives in nativeLibraryDir, which the app is allowed to execute. */
-    execl(runtime, runtime, root, prog, (char *)NULL);
+    execv(runtime, argv);
     dprintf(2, "exec %s failed: %s\n", runtime, strerror(errno));
     _exit(127);
 }
@@ -402,8 +448,74 @@ static void report_child(const char *root, const char *name, pid_t pid, const ch
     }
     diag(root, line);
     append_log(root, line);
+    char svc[1024];
+    snprintf(svc, sizeof(svc), "%s/fly/services.txt", root);
+    int sfd = open(svc, O_CREAT | O_APPEND | O_WRONLY, 0644);
+    if (sfd >= 0) {
+        dprintf(sfd, "%s\n", line);
+        close(sfd);
+    }
     diag_tail(root, log_name);
-    diag_tail(root, "sigsys.log");
+    snapshot_sigsys(root);
+    diag_tail(root, "sigsys.snap");
+}
+
+static int guest_readable(const char *root, const char *guest) {
+    char cur[1024];
+    snprintf(cur, sizeof(cur), "%s", guest);
+    for (int depth = 0; depth < 16; depth++) {
+        char host[1280];
+        snprintf(host, sizeof(host), "%s%s", root, cur);
+        struct stat st;
+        if (lstat(host, &st)) return 0;
+        if (!S_ISLNK(st.st_mode)) return access(host, R_OK) == 0;
+        char target[1024];
+        ssize_t n = readlink(host, target, sizeof(target) - 1);
+        if (n < 0) return 0;
+        target[n] = 0;
+        if (target[0] == '/') snprintf(cur, sizeof(cur), "%s", target);
+        else {
+            char *slash = strrchr(cur, '/');
+            if (!slash) return 0;
+            slash[1] = 0;
+            strncat(cur, target, sizeof(cur) - strlen(cur) - 1);
+        }
+    }
+    return 0;
+}
+
+static const char *first_readable(const char *root, const char **paths) {
+    for (int i = 0; paths[i]; i++) if (guest_readable(root, paths[i])) return paths[i];
+    return NULL;
+}
+
+static void snapshot_sigsys(const char *root) {
+    char src[1024], dst[1024];
+    snprintf(src, sizeof(src), "%s/fly/sigsys.log", root);
+    snprintf(dst, sizeof(dst), "%s/fly/sigsys.snap", root);
+    int in = open(src, O_RDONLY);
+    if (in < 0) return;
+    int out = open(dst, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (out < 0) { close(in); return; }
+    char buf[4096];
+    ssize_t n;
+    size_t total = 0;
+    char *all = NULL;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        char *next = realloc(all, total + (size_t)n + 1);
+        if (!next) break;
+        all = next;
+        memcpy(all + total, buf, (size_t)n);
+        total += (size_t)n;
+    }
+    close(in);
+    if (all) {
+        while (total > 0 && all[total - 1] != '\n') total--;
+        write(out, all, total);
+        fsync(out);
+        free(all);
+    }
+    close(out);
 }
 
 int fd_boot_guest(const char *root, const char *runtime_path, const char *allow, char *err, size_t err_len) {
@@ -454,6 +566,10 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         diag(root, line);
     }
 
+    char svcp[1024];
+    snprintf(svcp, sizeof(svcp), "%s/fly/services.txt", root);
+    unlink(svcp);
+
     set_status(root, "starting binder");
     paint_status(root);
     pid_t probe = spawn_rt(runtime_path, root, "--probe", "probe.log");
@@ -470,13 +586,30 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         return -1;
     }
     diag(root, "binderd still running");
+    {
+        char *pargs[] = { (char *)"--props", NULL };
+        pid_t props = spawn_argv(runtime_path, root, pargs, "props.log", -1);
+        usleep(150000);
+        report_child(root, "property-service", props, "props.log", 200);
+    }
+    {
+        char *cargs[] = { (char *)"--composer", NULL };
+        pid_t composer = spawn_argv(runtime_path, root, cargs, "composer-virt.log", -1);
+        usleep(80000);
+        report_child(root, "virtual-composer", composer, "composer-virt.log", 200);
+    }
+    {
+        char *iargs[] = { (char *)"--inputd", NULL };
+        pid_t inputd = spawn_argv(runtime_path, root, iargs, "inputd.log", -1);
+        usleep(50000);
+        report_child(root, "inputd", inputd, "inputd.log", 150);
+    }
     snprintf(path, sizeof(path), "%s/fly/binder.pid", root);
     int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
     if (fd >= 0) { dprintf(fd, "%d\n", binder); close(fd); }
 
     const char *svc = NULL;
-    snprintf(path, sizeof(path), "%s/system/bin/servicemanager", root);
-    if (access(path, R_OK) == 0) svc = "/system/bin/servicemanager";
+    if (guest_readable(root, "/system/bin/servicemanager")) svc = "/system/bin/servicemanager";
     else {
         snprintf(path, sizeof(path), "%s/system/bin/apexd", root);
     }
@@ -493,30 +626,65 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
     char status[512];
     snprintf(status, sizeof(status), "servicemanager started pid %d", (int)sm);
 
-    /* Try hwservicemanager, then zygote. Failures are recorded, not hidden. */
-    const char *next[] = { "/system/bin/hwservicemanager", "/system/bin/vndservicemanager", NULL };
+    const char *hw_paths[] = {
+        "/system/bin/hwservicemanager", "/system_ext/bin/hwservicemanager",
+        "/system/system_ext/bin/hwservicemanager", NULL
+    };
+    const char *hw = first_readable(root, hw_paths);
+    const char *next[] = {
+        hw ? hw : "/system_ext/bin/hwservicemanager",
+        "/vendor/bin/vndservicemanager",
+        "/vendor/bin/hw/vendor.qti.hardware.display.allocator-service",
+        "/vendor/bin/hw/android.hardware.power-service",
+        "/vendor/bin/hw/vendor.qti.hardware.display.composer-service",
+        NULL
+    };
+    diag(root, "software gralloc uses memfd ashmem");
+    const char *logs[] = {
+        "hwservicemanager.log", "vndservicemanager.log", "allocator.log", "power.log", "composer.log"
+    };
     for (int i = 0; next[i]; i++) {
-        snprintf(path, sizeof(path), "%s%s", root, next[i]);
-        if (access(path, R_OK)) continue;
-        const char *logn = i == 0 ? "hwservicemanager.log" : "vndservicemanager.log";
-        pid_t p = spawn_rt(runtime_path, root, next[i], logn);
-        report_child(root, next[i], p, logn, 600);
+        if (!guest_readable(root, next[i])) {
+            char miss[256];
+            snprintf(miss, sizeof(miss), "%s missing", next[i]);
+            diag(root, miss);
+            continue;
+        }
+        pid_t p = spawn_rt(runtime_path, root, next[i], logs[i]);
+        report_child(root, next[i], p, logs[i], 500);
     }
 
-    snprintf(path, sizeof(path), "%s/system/bin/surfaceflinger", root);
-    if (access(path, R_OK) == 0) {
+    if (guest_readable(root, "/system/bin/surfaceflinger")) {
         pid_t p = spawn_rt(runtime_path, root, "/system/bin/surfaceflinger", "surfaceflinger.log");
         report_child(root, "surfaceflinger", p, "surfaceflinger.log", 800);
     }
 
-    snprintf(path, sizeof(path), "%s/system/bin/app_process64", root);
-    if (access(path, R_OK) == 0) {
-        /* Zygote needs a fuller boot. Record that the binary is present. */
-        append_log(root, "app_process64 present");
+    if (guest_readable(root, "/system/bin/bootanimation")) {
+        pid_t p = spawn_rt(runtime_path, root, "/system/bin/bootanimation", "bootanimation.log");
+        report_child(root, "bootanimation", p, "bootanimation.log", 400);
+    }
+
+    if (guest_readable(root, "/system/bin/app_process64")) {
+        int zsock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        char zpath[1024];
+        snprintf(zpath, sizeof(zpath), "%s/dev/socket/zygote", root);
+        unlink(zpath);
+        struct sockaddr_un zaddr;
+        memset(&zaddr, 0, sizeof(zaddr));
+        zaddr.sun_family = AF_UNIX;
+        snprintf(zaddr.sun_path, sizeof(zaddr.sun_path), "%s", zpath);
+        if (zsock >= 0 && bind(zsock, (struct sockaddr *)&zaddr, sizeof(zaddr)) == 0) listen(zsock, 4);
+        char *zargv[] = {
+            (char *)"/system/bin/app_process64", (char *)"-Xzygote", (char *)"/system/bin",
+            (char *)"--zygote", (char *)"--start-system-server", (char *)"--socket-name=zygote", NULL
+        };
+        pid_t zp = spawn_argv(runtime_path, root, zargv, "zygote.log", zsock);
+        report_child(root, "zygote64", zp, "zygote.log", 1500);
+        if (zsock >= 0) close(zsock);
     }
 
     set_status(root, "boot diagnostics written");
-    paint_status(root);
+    snapshot_sigsys(root);
 
     snprintf(path, sizeof(path), "%s/fly/boot.pid", root);
     fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
@@ -525,18 +693,33 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
 }
 
 int fd_boot_status(const char *root, char *buf, size_t buf_len) {
+    snapshot_sigsys(root);
     char path[1024];
+    char svc[1024];
+    snprintf(svc, sizeof(svc), "%s/fly/services.txt", root);
+    int sfd = open(svc, O_RDONLY);
+    size_t used = 0;
+    if (sfd >= 0) {
+        ssize_t n = read(sfd, buf, buf_len - 1);
+        close(sfd);
+        if (n > 0) used = (size_t)n;
+        buf[used] = 0;
+    }
     diag_path(root, path, sizeof(path));
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         snprintf(path, sizeof(path), "%s/fly/status.txt", root);
         fd = open(path, O_RDONLY);
     }
-    if (fd < 0) { snprintf(buf, buf_len, "not started\n"); return 0; }
-    ssize_t n = read(fd, buf, buf_len - 1);
+    if (fd < 0) {
+        if (!used) snprintf(buf, buf_len, "not started\n");
+        return 0;
+    }
+    if (used + 1 < buf_len) buf[used++] = '\n';
+    ssize_t n = read(fd, buf + used, buf_len - used - 1);
     close(fd);
     if (n < 0) n = 0;
-    buf[n] = 0;
+    buf[used + (size_t)n] = 0;
     return 0;
 }
 
@@ -554,46 +737,3 @@ void fd_boot_stop(const char *root) {
     }
 }
 
-int fd_fb_info(const char *root, int *w, int *h, int *stride) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/fly/fb.rgba", root);
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    uint32_t hdr[4];
-    if (read(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr) || hdr[0] != 0x46444246u) { close(fd); return -1; }
-    close(fd);
-    if (w) *w = (int)hdr[1];
-    if (h) *h = (int)hdr[2];
-    if (stride) *stride = (int)hdr[3];
-    return 0;
-}
-
-int fd_fb_copy(const char *root, void *dst, size_t dst_len) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/fly/fb.rgba", root);
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    uint32_t hdr[4];
-    if (read(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) { close(fd); return -1; }
-    size_t need = (size_t)hdr[1] * hdr[2] * 4;
-    if (dst_len < need) { close(fd); return -1; }
-    size_t got = 0;
-    uint8_t *p = dst;
-    while (got < need) {
-        ssize_t n = read(fd, p + got, need - got);
-        if (n <= 0) break;
-        got += (size_t)n;
-    }
-    close(fd);
-    return got == need ? 0 : -1;
-}
-
-int fd_touch(const char *root, int action, int x, int y, int id) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/fly/touch", root);
-    int fd = open(path, O_CREAT | O_APPEND | O_WRONLY, 0644);
-    if (fd < 0) return -1;
-    dprintf(fd, "%d %d %d %d\n", action, x, y, id);
-    close(fd);
-    return 0;
-}
