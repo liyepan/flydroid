@@ -335,15 +335,32 @@ static void report_child(const char *root, const char *name, pid_t pid, const ch
         if (r == pid) break;
         usleep(50000);
     }
-    char line[256];
+    char reason[360] = {0};
+    if (r != 0 && log_name) {
+        char lpath[1024];
+        snprintf(lpath, sizeof(lpath), "%s/fly/%s", root, log_name);
+        FILE *lf = fopen(lpath, "r");
+        if (lf) {
+            char buf[512];
+            while (fgets(buf, sizeof(buf), lf)) {
+                char *nl = strchr(buf, '\n');
+                if (nl) *nl = 0;
+                if (buf[0] && strncmp(buf, "fd_rt:", 6)) snprintf(reason, sizeof(reason), "%s", buf);
+            }
+            fclose(lf);
+        }
+    }
+    char line[512];
     if (r == 0) {
         snprintf(line, sizeof(line), "%s pid %d still running", name, (int)pid);
     } else if (r < 0) {
         snprintf(line, sizeof(line), "%s pid %d wait failed: %s", name, (int)pid, strerror(errno));
     } else if (WIFEXITED(st)) {
-        snprintf(line, sizeof(line), "%s pid %d exit %d", name, (int)pid, WEXITSTATUS(st));
+        if (reason[0]) snprintf(line, sizeof(line), "%s pid %d exit %d: %s", name, (int)pid, WEXITSTATUS(st), reason);
+        else snprintf(line, sizeof(line), "%s pid %d exit %d: no stderr", name, (int)pid, WEXITSTATUS(st));
     } else if (WIFSIGNALED(st)) {
-        snprintf(line, sizeof(line), "%s pid %d signal %d", name, (int)pid, WTERMSIG(st));
+        if (reason[0]) snprintf(line, sizeof(line), "%s pid %d signal %d: %s", name, (int)pid, WTERMSIG(st), reason);
+        else snprintf(line, sizeof(line), "%s pid %d signal %d", name, (int)pid, WTERMSIG(st));
     } else {
         snprintf(line, sizeof(line), "%s pid %d status %d", name, (int)pid, st);
     }
@@ -478,6 +495,75 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
     snprintf(svcp, sizeof(svcp), "%s/fly/services.txt", root);
     unlink(svcp);
 
+    {
+        char lerr[256];
+        if (fd_sandbox_begin(root, lerr, sizeof(lerr))) diag(root, lerr);
+        if (fd_write_linker_config(root, lerr, sizeof(lerr))) {
+            diag(root, lerr);
+        }
+        if (guest_readable(root, "/apex/com.android.runtime/bin/linkerconfig")) {
+            char guest_dir[1024];
+            snprintf(guest_dir, sizeof(guest_dir), "%s/fly/ldguest", root);
+            fd_mkdirs(guest_dir, lerr, sizeof(lerr));
+            char *largs[] = {
+                (char *)"/apex/com.android.runtime/bin/linkerconfig",
+                (char *)"--target", (char *)"/fly/ldguest", NULL
+            };
+            pid_t lp = spawn_argv(runtime_path, root, largs, "linkerconfig.log", -1);
+            int lst = 0;
+            pid_t lw = 0;
+            for (int waited = 0; waited < 20000; waited += 50) {
+                lw = waitpid(lp, &lst, WNOHANG);
+                if (lw == lp) break;
+                usleep(50000);
+            }
+            if (lw != lp) {
+                kill(lp, SIGKILL);
+                lw = waitpid(lp, &lst, 0);
+            }
+            char guest_cfg[1100];
+            snprintf(guest_cfg, sizeof(guest_cfg), "%s/ld.config.txt", guest_dir);
+            lerr[0] = 0;
+            if (lw == lp && WIFEXITED(lst) && WEXITSTATUS(lst) == 0
+                && !fd_linker_config_ok(guest_cfg, lerr, sizeof(lerr))
+                && !fd_install_linker_config(guest_cfg, root, lerr, sizeof(lerr))) {
+                diag(root, "guest linkerconfig accepted");
+            } else {
+                if (lerr[0]) diag(root, lerr);
+                fd_write_linker_config(root, lerr, sizeof(lerr));
+                diag(root, "linkerconfig fallback written");
+            }
+            char lline[256];
+            if (lw == lp && WIFEXITED(lst)) {
+                snprintf(lline, sizeof(lline), "linkerconfig pid %d exit %d", (int)lp, WEXITSTATUS(lst));
+            } else if (lw == lp && WIFSIGNALED(lst)) {
+                snprintf(lline, sizeof(lline), "linkerconfig pid %d signal %d", (int)lp, WTERMSIG(lst));
+            } else {
+                snprintf(lline, sizeof(lline), "linkerconfig pid %d wait failed", (int)lp);
+            }
+            diag(root, lline);
+            {
+                char svc[1024];
+                snprintf(svc, sizeof(svc), "%s/fly/services.txt", root);
+                int sfd = open(svc, O_CREAT | O_APPEND | O_WRONLY, 0644);
+                if (sfd >= 0) { dprintf(sfd, "%s\n", lline); close(sfd); }
+            }
+            diag_tail(root, "linkerconfig.log");
+        }
+        char cfg[1024];
+        snprintf(cfg, sizeof(cfg), "%s/linkerconfig/ld.config.txt", root);
+        if (fd_linker_config_ok(cfg, lerr, sizeof(lerr))) {
+            diag(root, lerr);
+            snprintf(err, err_len, "linker config invalid");
+            set_status(root, "linker config invalid");
+            paint_status(root);
+            fd_sandbox_end();
+            return -1;
+        }
+        diag(root, "linker config ready");
+        fd_sandbox_end();
+    }
+
     set_status(root, "starting binder");
     paint_status(root);
     pid_t probe = spawn_rt(runtime_path, root, "--probe", "probe.log");
@@ -494,41 +580,6 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         return -1;
     }
     diag(root, "binderd still running");
-    if (guest_readable(root, "/apex/com.android.runtime/bin/linkerconfig")) {
-        char *largs[] = {
-            (char *)"/apex/com.android.runtime/bin/linkerconfig",
-            (char *)"--target", (char *)"/linkerconfig", NULL
-        };
-        pid_t lp = spawn_argv(runtime_path, root, largs, "linkerconfig.log", -1);
-        int lst = 0;
-        pid_t lw = 0;
-        for (int waited = 0; waited < 800; waited += 50) {
-            lw = waitpid(lp, &lst, WNOHANG);
-            if (lw == lp) break;
-            usleep(50000);
-        }
-        if (lw != lp) kill(lp, SIGTERM);
-        char cfg[1024];
-        snprintf(cfg, sizeof(cfg), "%s/linkerconfig/ld.config.txt", root);
-        FILE *cf = fopen(cfg, "r");
-        int generated = 1;
-        if (cf) {
-            char buf[128];
-            if (fgets(buf, sizeof(buf), cf) && !strstr(buf, "flydroid-generated")
-                && lw == lp && WIFEXITED(lst) && WEXITSTATUS(lst) == 0) {
-                generated = 0;
-            }
-            fclose(cf);
-        }
-        if (generated) {
-            char lerr[256];
-            fd_write_linker_config(root, lerr, sizeof(lerr));
-            diag(root, "linkerconfig fallback written");
-        } else {
-            diag(root, "guest linkerconfig wrote ld.config.txt");
-        }
-        report_child(root, "linkerconfig", lp, "linkerconfig.log", 0);
-    }
     {
         char *pargs[] = { (char *)"--props", NULL };
         pid_t props = spawn_argv(runtime_path, root, pargs, "props.log", -1);
@@ -594,7 +645,7 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
             continue;
         }
         pid_t p = spawn_rt(runtime_path, root, next[i], logs[i]);
-        report_child(root, next[i], p, logs[i], 500);
+        report_child(root, next[i], p, logs[i], i == 3 ? 1500 : 500);
     }
 
     if (guest_readable(root, "/system/bin/surfaceflinger")) {

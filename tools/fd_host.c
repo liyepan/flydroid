@@ -1,5 +1,6 @@
 /* Host helper for unpack and boot checks. SPDX-License-Identifier: Apache-2.0 */
 #include "fd.h"
+#include "fd_apex.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,13 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "boot") && argc == 4) {
         if (fd_prepare_guest(argv[2], err, sizeof(err)) || fd_boot_guest(argv[2], argv[3], NULL, err, sizeof(err))) {
             fprintf(stderr, "boot failed: %s\n", err);
+            return 1;
+        }
+        return 0;
+    }
+    if (!strcmp(argv[1], "ldcheck") && argc == 3) {
+        if (fd_linker_config_ok(argv[2], err, sizeof(err))) {
+            fprintf(stderr, "%s\n", err);
             return 1;
         }
         return 0;

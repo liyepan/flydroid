@@ -274,8 +274,11 @@ private fun FlydroidApp() {
                     val lines = File(root, "fly/services.txt").takeIf { it.isFile }?.readLines().orEmpty()
                         .filter { !it.contains("SIGSYS") }
                     services = lines.joinToString("\n")
-                    val total = lines.size
-                    val up = lines.count { it.contains("still running") }
+                    val counted = lines.filter {
+                        !it.startsWith("probe ") && !it.startsWith("linkerconfig ")
+                    }
+                    val total = counted.size
+                    val up = counted.count { it.contains("still running") }
                     chip = when {
                         busy -> "启动中 · $up/$total 服务"
                         running && total > 0 && up == total -> "运行中"
