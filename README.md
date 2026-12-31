@@ -74,6 +74,7 @@ make
 - 展开 APEX 里的 ext4 payload，包括带空洞和多层 extent 的文件
 - 运行时加载动态程序，伪装 uid 0，改写访客路径，并在沙箱内解析绝对符号链接
 - 启动隔离 Binder 代理、属性服务和最小启动链
+- 展开 APEX/CAPEX，生成 linker 命名空间，让 i18n、ART 和 VNDK 库可被解析
 - 应用界面：下载或导入固件、展开、启动、显示开机动画、按服务显示运行或退出原因、记录触摸
 
 构建机上已经用这份固件核对过：`system` 展开结果与参考解包的文件集合一致，抽查文件内容一致。`qemu-aarch64` 能进入访客 linker，但这个 qemu 版本安装 seccomp 会返回 `Invalid argument`，因此主机上的路径改写没有生效，`servicemanager` 停在找不到 `libc.so`。

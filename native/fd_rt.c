@@ -918,9 +918,8 @@ static long dispatch(long nr, long *a) {
         const char *allow = getenv("FLYDROID_ALLOW");
         if (asprintf(&env_allow, "FLYDROID_ALLOW=%s", allow ? allow : "") < 0) return -ENOMEM;
         if (asprintf(&env_native, "FLYDROID_NATIVE=%s", g_native) < 0) return -ENOMEM;
-        const char *llp = getenv("LD_LIBRARY_PATH");
         const char *cfg = getenv("LD_CONFIG_FILE");
-        if (asprintf(&env_lib, "LD_LIBRARY_PATH=%s", llp ? llp : "") < 0) return -ENOMEM;
+        if (asprintf(&env_lib, "FLYUNUSED=1") < 0) return -ENOMEM;
         if (asprintf(&env_cfg, "LD_CONFIG_FILE=%s", cfg ? cfg : "") < 0) return -ENOMEM;
         char *envp[] = {
             env_root, env_allow, env_native, env_lib, env_cfg,
@@ -1014,6 +1013,8 @@ static void log_sigsys(siginfo_t *info, long nr, long *a, int handled) {
                      (unsigned long)a[3], (unsigned long)a[4], (unsigned long)a[5]);
     if (n < 0) return;
     if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
+    const char *trace = getenv("FLYDROID_SIGSYS");
+    if (!trace || strcmp(trace, "1")) return;
     log_line(line, n);
 }
 
@@ -1478,10 +1479,8 @@ int main(int argc, char **argv) {
     snprintf(envbuf[0], sizeof(envbuf[0]), "PATH=/system/bin:/vendor/bin");
     snprintf(envbuf[1], sizeof(envbuf[1]), "ANDROID_ROOT=/system");
     snprintf(envbuf[2], sizeof(envbuf[2]), "ANDROID_DATA=/data");
-    snprintf(envbuf[3], sizeof(envbuf[3]),
-             "LD_LIBRARY_PATH=%s/system/lib64:%s/system_ext/lib64:%s/product/lib64:%s/vendor/lib64:%s/odm/lib64:%s/apex/com.android.runtime/lib64/bionic:%s/apex/com.android.runtime/lib64",
-             g_root, g_root, g_root, g_root, g_root, g_root, g_root);
-    snprintf(envbuf[4], sizeof(envbuf[4]), "LD_CONFIG_FILE=%s/linkerconfig/ld.config.txt", g_root);
+    snprintf(envbuf[3], sizeof(envbuf[3]), "LD_CONFIG_FILE=%s/linkerconfig/ld.config.txt", g_root);
+    snprintf(envbuf[4], sizeof(envbuf[4]), "FLYUNUSED=1");
     snprintf(envbuf[5], sizeof(envbuf[5]), "FLYDROID_ROOT=%s", g_root);
     snprintf(envbuf[6], sizeof(envbuf[6]), "ANDROID_ART_ROOT=/apex/com.android.art");
     snprintf(envbuf[7], sizeof(envbuf[7]), "ANDROID_I18N_ROOT=/apex/com.android.i18n");

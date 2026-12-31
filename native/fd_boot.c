@@ -1,6 +1,7 @@
 /* Guest preparation, boot sequence, software framebuffer. SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include "fd.h"
+#include "fd_apex.h"
 #include "fd_display.h"
 #include "fd_props.h"
 
@@ -180,80 +181,6 @@ static int write_file(const char *path, const char *text) {
     return w == (ssize_t)n ? 0 : -1;
 }
 
-static int extract_stored_payload(const char *apex, const char *out_img) {
-    int fd = open(apex, O_RDONLY);
-    if (fd < 0) return -1;
-    uint8_t lh[30];
-    if (pread(fd, lh, 30, 0) != 30) { close(fd); return -1; }
-    /* Walk local headers until apex_payload.img. APEX zips are small. */
-    off_t off = 0;
-    struct stat st;
-    if (fstat(fd, &st)) { close(fd); return -1; }
-    while (off + 30 < st.st_size) {
-        if (pread(fd, lh, 30, off) != 30) break;
-        if (lh[0] != 'P' || lh[1] != 'K' || lh[2] != 3 || lh[3] != 4) break;
-        uint16_t method = (uint16_t)lh[8] | ((uint16_t)lh[9] << 8);
-        uint32_t comp = (uint32_t)lh[18] | ((uint32_t)lh[19] << 8) | ((uint32_t)lh[20] << 16) | ((uint32_t)lh[21] << 24);
-        uint16_t nlen = (uint16_t)lh[26] | ((uint16_t)lh[27] << 8);
-        uint16_t elen = (uint16_t)lh[28] | ((uint16_t)lh[29] << 8);
-        char name[128];
-        if (nlen >= sizeof(name)) { close(fd); return -1; }
-        if (pread(fd, name, nlen, off + 30) != nlen) break;
-        name[nlen] = 0;
-        off_t data = off + 30 + nlen + elen;
-        if (!strcmp(name, "apex_payload.img")) {
-            if (method != 0) { close(fd); return -1; }
-            int out = fd_open_sb(out_img, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-            if (out < 0) { close(fd); return -1; }
-            uint8_t *buf = malloc(comp ? comp : 1);
-            if (!buf || pread(fd, buf, comp, data) != (ssize_t)comp || write(out, buf, comp) != (ssize_t)comp) {
-                free(buf); close(out); close(fd); return -1;
-            }
-            free(buf);
-            close(out);
-            close(fd);
-            return 0;
-        }
-        off = data + comp;
-    }
-    close(fd);
-    return -1;
-}
-
-static int activate_apex_dir(const char *root, const char *dir, char *err, size_t err_len) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/%s", root, dir);
-    DIR *d = opendir(path);
-    if (!d) return 0;
-    struct dirent *de;
-    while ((de = readdir(d))) {
-        size_t n = strlen(de->d_name);
-        if (n < 6 || strcmp(de->d_name + n - 5, ".apex")) continue;
-        char apex[1024], img[1024], dest[1024], name[128];
-        snprintf(apex, sizeof(apex), "%s/%s", path, de->d_name);
-        snprintf(name, sizeof(name), "%s", de->d_name);
-        name[n - 5] = 0;
-        snprintf(img, sizeof(img), "%s/fly/%s.img", root, name);
-        snprintf(dest, sizeof(dest), "%s/apex/%s", root, name);
-        if (extract_stored_payload(apex, img)) continue;
-        uint8_t sb[1100];
-        int fd = open(img, O_RDONLY);
-        if (fd < 0) continue;
-        ssize_t got = pread(fd, sb, sizeof(sb), 0);
-        close(fd);
-        int rc = -1;
-        if (got > 1082 && sb[1080] == 0x53 && sb[1081] == 0xef) rc = fd_extract_ext4(img, dest, err, err_len);
-        else rc = fd_extract_erofs(img, dest, err, err_len);
-        fd_unlink_sb(img);
-        if (rc) {
-            closedir(d);
-            return -1;
-        }
-    }
-    closedir(d);
-    return 0;
-}
-
 int fd_prepare_guest(const char *root, char *err, size_t err_len) {
     if (fd_sandbox_begin(root, err, err_len)) return -1;
     char path[1024];
@@ -266,31 +193,8 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
     write_file(path, "");
     snprintf(path, sizeof(path), "%s/dev/zero", root);
     write_file(path, "");
-    snprintf(path, sizeof(path), "%s/linkerconfig/ld.config.txt", root);
-    write_file(path,
-        "dir.system = /system/bin/\n"
-        "dir.vendor = /vendor/bin/\n"
-        "[system]\n"
-        "namespace.default.isolated = false\n"
-        "namespace.default.search.paths = /system/${LIB}\n"
-        "namespace.default.search.paths += /system_ext/${LIB}\n"
-        "namespace.default.search.paths += /product/${LIB}\n"
-        "namespace.default.search.paths += /vendor/${LIB}\n"
-        "namespace.default.search.paths += /odm/${LIB}\n"
-        "namespace.default.asan.search.paths = /data/asan/system/${LIB}\n"
-        "namespace.default.links = default\n"
-        "namespace.default.permitted.paths = /system/${LIB}\n"
-        "namespace.default.permitted.paths += /system_ext/${LIB}\n"
-        "namespace.default.permitted.paths += /product/${LIB}\n"
-        "namespace.default.permitted.paths += /vendor/${LIB}\n"
-        "namespace.default.permitted.paths += /odm/${LIB}\n"
-        "namespace.default.permitted.paths += /apex/com.android.runtime/${LIB}\n"
-        "namespace.default.permitted.paths += /apex/com.android.runtime/${LIB}/bionic\n"
-        "namespace.default.permitted.paths += /fly/lib\n"
-        "namespace.default.search.paths += /apex/com.android.runtime/${LIB}\n"
-        "namespace.default.search.paths += /apex/com.android.runtime/${LIB}/bionic\n"
-        "namespace.default.search.paths += /fly/lib\n"
-        "namespace.default.link.default.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so\n");
+    snprintf(path, sizeof(path), "%s/linkerconfig", root);
+    if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
     /* system-as-root style links expected by Android init */
     snprintf(path, sizeof(path), "%s/system/bin", root);
     if (access(path, R_OK) == 0) {
@@ -331,10 +235,7 @@ int fd_prepare_guest(const char *root, char *err, size_t err_len) {
         snprintf(dens, sizeof(dens), "%dx%d", dw, dh);
         fd_props_set("ro.flydroid.display", dens);
     }
-    snprintf(path, sizeof(path), "%s/apex", root);
-    if (fd_mkdirs(path, err, err_len)) { fd_sandbox_end(); return -1; }
-    if (activate_apex_dir(root, "system/apex", err, err_len)) { fd_sandbox_end(); return -1; }
-    if (activate_apex_dir(root, "system_ext/apex", err, err_len)) { fd_sandbox_end(); return -1; }
+    if (fd_activate_apexes(root, err, err_len)) { fd_sandbox_end(); return -1; }
     set_status(root, "guest prepared");
     paint_status(root);
     fd_sandbox_end();
@@ -555,11 +456,18 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
     } else {
         diag(root, "hook library readable from nativeLibraryDir");
     }
+    if (fd_prepare_guest(root, err, err_len)) return -1;
     setenv("FLYDROID_NATIVE", native, 1);
     setenv("FLYDROID_HOOK", "/fly/lib/libfd_hook.so", 1);
     setenv("FLYDROID_ROOT", root, 1);
     if (allow && allow[0]) setenv("FLYDROID_ALLOW", allow, 1);
     else setenv("FLYDROID_ALLOW", native, 1);
+    {
+        char trace[1024];
+        snprintf(trace, sizeof(trace), "%s/fly/sigsys.on", root);
+        if (access(trace, R_OK) == 0) setenv("FLYDROID_SIGSYS", "1", 1);
+        else setenv("FLYDROID_SIGSYS", "0", 1);
+    }
     {
         char line[768];
         snprintf(line, sizeof(line), "path allowlist %s", getenv("FLYDROID_ALLOW"));
@@ -586,6 +494,41 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         return -1;
     }
     diag(root, "binderd still running");
+    if (guest_readable(root, "/apex/com.android.runtime/bin/linkerconfig")) {
+        char *largs[] = {
+            (char *)"/apex/com.android.runtime/bin/linkerconfig",
+            (char *)"--target", (char *)"/linkerconfig", NULL
+        };
+        pid_t lp = spawn_argv(runtime_path, root, largs, "linkerconfig.log", -1);
+        int lst = 0;
+        pid_t lw = 0;
+        for (int waited = 0; waited < 800; waited += 50) {
+            lw = waitpid(lp, &lst, WNOHANG);
+            if (lw == lp) break;
+            usleep(50000);
+        }
+        if (lw != lp) kill(lp, SIGTERM);
+        char cfg[1024];
+        snprintf(cfg, sizeof(cfg), "%s/linkerconfig/ld.config.txt", root);
+        FILE *cf = fopen(cfg, "r");
+        int generated = 1;
+        if (cf) {
+            char buf[128];
+            if (fgets(buf, sizeof(buf), cf) && !strstr(buf, "flydroid-generated")
+                && lw == lp && WIFEXITED(lst) && WEXITSTATUS(lst) == 0) {
+                generated = 0;
+            }
+            fclose(cf);
+        }
+        if (generated) {
+            char lerr[256];
+            fd_write_linker_config(root, lerr, sizeof(lerr));
+            diag(root, "linkerconfig fallback written");
+        } else {
+            diag(root, "guest linkerconfig wrote ld.config.txt");
+        }
+        report_child(root, "linkerconfig", lp, "linkerconfig.log", 0);
+    }
     {
         char *pargs[] = { (char *)"--props", NULL };
         pid_t props = spawn_argv(runtime_path, root, pargs, "props.log", -1);
@@ -636,12 +579,12 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         "/vendor/bin/vndservicemanager",
         "/vendor/bin/hw/vendor.qti.hardware.display.allocator-service",
         "/vendor/bin/hw/android.hardware.power-service",
-        "/vendor/bin/hw/vendor.qti.hardware.display.composer-service",
         NULL
     };
     diag(root, "software gralloc uses memfd ashmem");
+    diag(root, "qti composer skipped; virtual composer owns the display");
     const char *logs[] = {
-        "hwservicemanager.log", "vndservicemanager.log", "allocator.log", "power.log", "composer.log"
+        "hwservicemanager.log", "vndservicemanager.log", "allocator.log", "power.log"
     };
     for (int i = 0; next[i]; i++) {
         if (!guest_readable(root, next[i])) {

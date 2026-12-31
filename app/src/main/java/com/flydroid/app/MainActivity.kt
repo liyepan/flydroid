@@ -19,6 +19,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -45,11 +46,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -78,6 +79,7 @@ import kotlin.concurrent.thread
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
         setContent { FlydroidApp() }
     }
 
@@ -111,10 +113,13 @@ private fun FlydroidApp() {
         var version by remember { mutableStateOf(readVersion(root)) }
         var sizeText by remember { mutableStateOf(formatSize(dirSize(work))) }
         var busy by remember { mutableStateOf(false) }
-        var logOpen by remember { mutableStateOf(true) }
+        var running by remember { mutableStateOf(false) }
+        var diagOpen by remember { mutableStateOf(false) }
         var settings by remember { mutableStateOf(false) }
+        var sigsys by remember { mutableStateOf(File(root, "fly/sigsys.on").exists()) }
         var guest by remember { mutableStateOf<Bitmap?>(null) }
         var services by remember { mutableStateOf("") }
+        var chip by remember { mutableStateOf("未启动") }
         val log = remember { mutableStateListOf("flydroid 已启动") }
         val main = remember { Handler(Looper.getMainLooper()) }
 
@@ -204,49 +209,94 @@ private fun FlydroidApp() {
             }
         }
 
-        LaunchedEffect(guest != null) {
-            if (guest == null) return@LaunchedEffect
+        fun exportLog() {
+            val logFile = File(context.filesDir, "flydroid-export.log")
+            logFile.writeText(snapshotLogs(root, log.joinToString("\n")))
+            val uri = FileProvider.getUriForFile(context, context.packageName + ".files", logFile)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(send, "导出日志"))
+        }
+
+        fun startGuest() {
+            busy = true
+            chip = "启动中"
+            thread(name = "guest-boot") {
+                try {
+                    Native.prepare(root.absolutePath)
+                    val info = context.applicationInfo
+                    val runtime = File(info.nativeLibraryDir, "libfd_rt.so")
+                    val allow = buildList {
+                        add(info.nativeLibraryDir)
+                        add(info.dataDir)
+                        add(info.sourceDir)
+                        File(info.sourceDir).parent?.let { add(it) }
+                        info.splitSourceDirs?.forEach { add(it) }
+                    }.joinToString(":")
+                    val dm = context.resources.displayMetrics
+                    Native.setDisplay(root.absolutePath, dm.widthPixels, dm.heightPixels, dm.densityDpi)
+                    thread(name = "bootanim") {
+                        playBootAnimation(File(root, "system/media/bootanimation.zip"), dm.widthPixels, dm.heightPixels) { frame ->
+                            Native.blit(root.absolutePath, frame.width, frame.height, bitmapRgba(frame))
+                            main.post { guest = frame }
+                        }
+                    }
+                    Native.boot(root.absolutePath, runtime.absolutePath, allow)
+                    main.post {
+                        running = true
+                        if (guest == null) guest = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+                    }
+                } catch (e: Exception) {
+                    note("启动失败：${e.message}")
+                    main.post { chip = "启动失败" }
+                } finally {
+                    main.post { busy = false }
+                }
+            }
+        }
+
+        LaunchedEffect(state) {
+            if (state != FwState.Ready) return@LaunchedEffect
+            thread(name = "apex-upgrade") {
+                try { Native.prepare(root.absolutePath) } catch (_: Exception) {}
+            }
+        }
+
+        LaunchedEffect(guest != null, running, busy) {
             while (true) {
                 try {
                     val info = Native.fbInfo(root.absolutePath)
                     val px = Native.fbCopy(root.absolutePath)
                     if (info != null && px != null) guest = rgbaBitmap(info[0], info[1], px)
-                    val diag = Native.status(root.absolutePath)
-                    services = diag.lineSequence().filter { line ->
-                        line.contains("still running") || line.contains(" exit ") || line.contains(" signal ") || line.contains(" missing")
-                    }.take(20).joinToString("\n")
+                    val lines = File(root, "fly/services.txt").takeIf { it.isFile }?.readLines().orEmpty()
+                        .filter { !it.contains("SIGSYS") }
+                    services = lines.joinToString("\n")
+                    val total = lines.size
+                    val up = lines.count { it.contains("still running") }
+                    chip = when {
+                        busy -> "启动中 · $up/$total 服务"
+                        running && total > 0 && up == total -> "运行中"
+                        running -> "运行中 · $up/$total 服务"
+                        else -> "未启动"
+                    }
                 } catch (_: Exception) {
                 }
-                kotlinx.coroutines.delay(250)
+                kotlinx.coroutines.delay(400)
             }
         }
 
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = { Text("flydroid") },
-                    actions = {
-                        IconButton(onClick = { settings = true }) {
-                            Icon(Icons.Outlined.Settings, contentDescription = "设置")
-                        }
-                    },
-                )
-            },
-        ) { pad ->
+        if (state != FwState.Ready) {
             Column(
-                Modifier
-                    .fillMaxSize()
-                    .padding(pad)
-                    .padding(16.dp)
-                    .verticalScroll(rememberScrollState()),
+                Modifier.fillMaxSize().padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 FirmwareCard(state, step, progress, version, sizeText)
                 Button(
                     onClick = {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse("https://www.flyme.com/firmwarelist-199.html")),
-                        )
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.flyme.com/firmwarelist-199.html")))
                     },
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !busy,
@@ -256,82 +306,16 @@ private fun FlydroidApp() {
                     modifier = Modifier.fillMaxWidth(),
                     enabled = !busy,
                 ) { Text("导入 update.zip") }
-                OutlinedButton(
-                    onClick = {
-                        busy = true
-                        thread(name = "guest-boot") {
-                            try {
-                                Native.prepare(root.absolutePath)
-                                val info = context.applicationInfo
-                                val runtime = File(info.nativeLibraryDir, "libfd_rt.so")
-                                val allow = buildList {
-                                    add(info.nativeLibraryDir)
-                                    add(info.dataDir)
-                                    add(info.sourceDir)
-                                    File(info.sourceDir).parent?.let { add(it) }
-                                    info.splitSourceDirs?.forEach { add(it) }
-                                }.joinToString(":")
-                                val dm = context.resources.displayMetrics
-                                Native.setDisplay(root.absolutePath, dm.widthPixels, dm.heightPixels, dm.densityDpi)
-                                thread(name = "bootanim") {
-                                    playBootAnimation(File(root, "system/media/bootanimation.zip"), dm.widthPixels, dm.heightPixels) { frame ->
-                                        Native.blit(root.absolutePath, frame.width, frame.height, bitmapRgba(frame))
-                                        main.post { guest = frame }
-                                    }
-                                }
-                                Native.boot(root.absolutePath, runtime.absolutePath, allow)
-                                val diag = Native.status(root.absolutePath)
-                                main.post { services = diag.lineSequence().take(20).joinToString("\n") }
-                                note(diag)
-                                val logFile = File(context.filesDir, "flydroid.log")
-                                logFile.appendText(diag + "\n")
-                                try {
-                                    val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "80"))
-                                    val text = proc.inputStream.bufferedReader().readText()
-                                    val avc = text.lineSequence().filter { it.contains("avc:") || it.contains("denied") }.take(40).joinToString("\n")
-                                    note(if (avc.isBlank()) "SELinux denials: none visible to the app" else "SELinux denials:\n$avc")
-                                    logFile.appendText(avc + "\n")
-                                } catch (e: Exception) {
-                                    note("SELinux log unavailable: ${e.message}")
-                                }
-                                if (guest == null) main.post { guest = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888) }
-                            } catch (e: Exception) {
-                                note("启动失败：${e.message}")
-                            } finally {
-                                main.post { busy = false }
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !busy && state == FwState.Ready,
-                ) { Text("启动访客系统") }
-                OutlinedButton(
-                    onClick = {
-                        val logFile = File(context.filesDir, "flydroid-export.log")
-                        logFile.writeText(snapshotLogs(root, log.joinToString("\n")))
-                        val uri = FileProvider.getUriForFile(context, context.packageName + ".files", logFile)
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        context.startActivity(Intent.createChooser(send, "导出日志"))
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("导出日志") }
-
-                if (services.isNotBlank()) {
-                    Text(services, fontFamily = FontFamily.Monospace)
-                }
-
+            }
+        } else {
+            Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)) {
                 guest?.let { bmp ->
                     Image(
                         bitmap = bmp.asImageBitmap(),
                         contentDescription = "访客画面",
+                        contentScale = androidx.compose.ui.layout.ContentScale.Fit,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(420.dp)
-                            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
+                            .fillMaxSize()
                             .pointerInput(Unit) {
                                 awaitEachGesture {
                                     val down = awaitFirstDown()
@@ -349,16 +333,60 @@ private fun FlydroidApp() {
                             },
                     )
                 }
-
-                LogCard(
-                    open = logOpen,
-                    lines = log,
-                    onToggle = { logOpen = !logOpen },
-                    onCopy = {
-                        val clip = context.getSystemService(ClipboardManager::class.java)
-                        clip.setPrimaryClip(ClipData.newPlainText("flydroid", log.joinToString("\n")))
+                Row(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 36.dp, start = 12.dp, end = 12.dp)
+                        .fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        chip,
+                        color = androidx.compose.ui.graphics.Color.White,
+                        modifier = Modifier
+                            .background(androidx.compose.ui.graphics.Color(0x99000000), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                    Row {
+                        TextButton(onClick = { diagOpen = true }) { Text("诊断", color = androidx.compose.ui.graphics.Color.White) }
+                        IconButton(onClick = { settings = true }) {
+                            Icon(Icons.Outlined.Settings, contentDescription = "设置", tint = androidx.compose.ui.graphics.Color.White)
+                        }
+                    }
+                }
+                Button(
+                    onClick = {
+                        if (running) {
+                            thread {
+                                try { Native.stop(root.absolutePath) } catch (_: Exception) {}
+                                main.post {
+                                    running = false
+                                    guest = null
+                                    chip = "未启动"
+                                }
+                            }
+                        } else startGuest()
                     },
-                )
+                    enabled = !busy,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 28.dp),
+                ) { Text(if (running) "停止" else "启动") }
+            }
+        }
+
+        if (diagOpen) {
+            ModalBottomSheet(onDismissRequest = { diagOpen = false }) {
+                Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("诊断", style = MaterialTheme.typography.titleMedium)
+                    Text(services.ifBlank { "还没有服务状态" }, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        log.filter { !it.contains("SIGSYS") }.takeLast(40).joinToString("\n"),
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedButton(onClick = { exportLog() }, modifier = Modifier.fillMaxWidth()) { Text("导出日志") }
+                    Spacer(Modifier.height(24.dp))
+                }
             }
         }
 
@@ -367,7 +395,21 @@ private fun FlydroidApp() {
                 onDismissRequest = { settings = false },
                 title = { Text("设置") },
                 text = {
-                    Text("固件和展开结果只保存在应用私有目录。删除后需要重新导入 update.zip。")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("固件和展开结果只保存在应用私有目录。删除后需要重新导入 update.zip。")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("记录 SIGSYS", modifier = Modifier.weight(1f))
+                            Switch(checked = sigsys, onCheckedChange = { on ->
+                                sigsys = on
+                                val flag = File(root, "fly/sigsys.on")
+                                if (on) {
+                                    flag.parentFile?.mkdirs()
+                                    flag.writeText("1\n")
+                                } else flag.delete()
+                            })
+                        }
+                        TextButton(onClick = { exportLog() }) { Text("导出日志") }
+                    }
                 },
                 confirmButton = {
                     TextButton(onClick = {
@@ -375,8 +417,10 @@ private fun FlydroidApp() {
                             try { Native.stop(root.absolutePath) } catch (_: Exception) {}
                             work.deleteRecursively()
                             zip.delete()
-                            main.post { guest = null }
-                            note("已删除展开数据")
+                            main.post {
+                                guest = null
+                                running = false
+                            }
                             refresh()
                         }
                         settings = false
@@ -525,7 +569,10 @@ private fun snapshotLogs(root: File, uiLog: String): String {
         val file = File(root, name)
         if (!file.isFile) continue
         out.append("\n--- ").append(name).append(" ---\n")
-        out.append(completeLines(file.readText())).append('\n')
+        val body = completeLines(file.readText())
+        val filtered = if (File(root, "fly/sigsys.on").exists()) body
+        else body.lineSequence().filter { !it.contains("SIGSYS") }.joinToString("\n")
+        out.append(filtered).append('\n')
     }
     File(root, "fly/sigsys.snap").writeText(completeLines(File(root, "fly/sigsys.log").takeIf { it.isFile }?.readText() ?: "") + "\n")
     return out.toString()

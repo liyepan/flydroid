@@ -14,6 +14,7 @@ add_library(flydroid SHARED
     ${NATIVE}/fd_lz4.c
     ${NATIVE}/fd_fs.c
     ${NATIVE}/fd_boot.c
+    ${NATIVE}/fd_apex.c
     ${NATIVE}/fd_props.c
     ${NATIVE}/fd_display.c
     ${XZ}/linux/lib/xz/xz_crc32.c

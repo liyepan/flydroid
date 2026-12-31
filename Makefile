@@ -14,8 +14,8 @@ test: fd_host
 	$(CC) $(CFLAGS) -o /tmp/test_sandbox tools/test_sandbox.c native/fd_fs.c
 	/tmp/test_sandbox
 
-fd_host: tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_fs.c native/fd_props.c native/fd_display.c
-	$(CC) $(CFLAGS) -pthread -o $@ tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_fs.c native/fd_props.c native/fd_display.c $(XZSRC) $(BZSRC) -lz
+fd_host: tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_apex.c native/fd_fs.c native/fd_props.c native/fd_display.c
+	$(CC) $(CFLAGS) -pthread -o $@ tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_apex.c native/fd_fs.c native/fd_props.c native/fd_display.c $(XZSRC) $(BZSRC) -lz
 
 fd_rt: native/fd_rt.c native/fd_binder.c native/fd_props.c native/fd_display.c
 	$(CC) $(CFLAGS) -pthread -o $@ native/fd_rt.c native/fd_binder.c native/fd_props.c native/fd_display.c
