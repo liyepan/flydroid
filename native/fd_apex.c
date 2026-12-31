@@ -478,7 +478,26 @@ int fd_write_linker_config(const char *root, char *err, size_t err_len) {
             fprintf(f, "dir.%s = /apex/%s@%ld/bin/\n", ents[i].module, ents[i].module, ents[i].version);
         }
     }
-    fprintf(f, "dir.apex = /apex/\n\n");
+    fprintf(f, "dir.apex = /apex/\n");
+    char alt[512];
+    alt[0] = 0;
+    if (!strncmp(root, "/data/data/", 11)) snprintf(alt, sizeof(alt), "/data/user/0/%s", root + 11);
+    else if (!strncmp(root, "/data/user/0/", 13)) snprintf(alt, sizeof(alt), "/data/data/%s", root + 13);
+    const char *hosts[2] = { root, alt };
+    for (int h = 0; h < 2; h++) {
+        if (!hosts[h][0]) continue;
+        fprintf(f, "dir.system = %s/system/bin/\n", hosts[h]);
+        fprintf(f, "dir.system = %s/system/xbin/\n", hosts[h]);
+        fprintf(f, "dir.system = %s/system_ext/bin/\n", hosts[h]);
+        fprintf(f, "dir.system = %s/product/bin/\n", hosts[h]);
+        fprintf(f, "dir.vendor = %s/vendor/bin/\n", hosts[h]);
+        fprintf(f, "dir.vendor = %s/odm/bin/\n", hosts[h]);
+        for (int i = 0; i < n; i++) {
+            fprintf(f, "dir.%s = %s/apex/%s/bin/\n", ents[i].module, hosts[h], ents[i].module);
+        }
+        fprintf(f, "dir.apex = %s/apex/\n", hosts[h]);
+    }
+    fprintf(f, "\n");
 
     int have_vndk = vndk_present(root);
     const char *sections[] = { "system", "vendor", NULL };
@@ -514,6 +533,8 @@ int fd_write_linker_config(const char *root, char *err, size_t err_len) {
         fprintf(f, "namespace.default.permitted.paths += /odm\n");
         fprintf(f, "namespace.default.permitted.paths += /apex\n");
         fprintf(f, "namespace.default.permitted.paths += /fly/lib\n");
+        fprintf(f, "namespace.default.permitted.paths += %s\n", root);
+        if (alt[0]) fprintf(f, "namespace.default.permitted.paths += %s\n", alt);
         fprintf(f, "namespace.default.links = sphal");
         if (have_vndk) fprintf(f, ",vndk");
         for (int i = 0; i < n; i++) {
@@ -523,10 +544,15 @@ int fd_write_linker_config(const char *root, char *err, size_t err_len) {
         }
         fprintf(f, "\n");
         fprintf(f, "namespace.default.link.default.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so\n");
+        fprintf(f, "namespace.default.link.sphal.allow_all_shared_libs = true\n");
+        if (have_vndk) fprintf(f, "namespace.default.link.vndk.allow_all_shared_libs = true\n");
         for (int i = 0; i < n; i++) {
-            if (!ents[i].nprovide) continue;
             char ns[96];
             ns_name(ents[i].module, ns, sizeof(ns));
+            if (!ents[i].nprovide) {
+                fprintf(f, "namespace.default.link.%s.allow_all_shared_libs = true\n", ns);
+                continue;
+            }
             fprintf(f, "namespace.default.link.%s.shared_libs = %s", ns, ents[i].provide[0]);
             for (int k = 1; k < ents[i].nprovide; k++) fprintf(f, ":%s", ents[i].provide[k]);
             fprintf(f, "\n");
@@ -540,8 +566,16 @@ int fd_write_linker_config(const char *root, char *err, size_t err_len) {
         fprintf(f, "namespace.sphal.search.paths += /odm/lib64/hw\n");
         fprintf(f, "namespace.sphal.permitted.paths = /vendor\n");
         fprintf(f, "namespace.sphal.permitted.paths += /odm\n");
+        fprintf(f, "namespace.sphal.permitted.paths += %s/vendor\n", root);
+        fprintf(f, "namespace.sphal.permitted.paths += %s/odm\n", root);
+        if (alt[0]) {
+            fprintf(f, "namespace.sphal.permitted.paths += %s/vendor\n", alt);
+            fprintf(f, "namespace.sphal.permitted.paths += %s/odm\n", alt);
+        }
         if (have_vndk) fprintf(f, "namespace.sphal.links = default,vndk\n");
         else fprintf(f, "namespace.sphal.links = default\n");
+        fprintf(f, "namespace.sphal.link.default.allow_all_shared_libs = true\n");
+        if (have_vndk) fprintf(f, "namespace.sphal.link.vndk.allow_all_shared_libs = true\n");
         if (have_vndk) {
             fprintf(f, "namespace.vndk.isolated = true\n");
             fprintf(f, "namespace.vndk.search.paths = /vendor/lib64\n");
@@ -552,6 +586,7 @@ int fd_write_linker_config(const char *root, char *err, size_t err_len) {
                 }
             }
             fprintf(f, "namespace.vndk.links = default\n");
+            fprintf(f, "namespace.vndk.link.default.allow_all_shared_libs = true\n");
         }
         for (int i = 0; i < n; i++) {
             char ns[96];
@@ -559,7 +594,10 @@ int fd_write_linker_config(const char *root, char *err, size_t err_len) {
             fprintf(f, "namespace.%s.isolated = true\n", ns);
             fprintf(f, "namespace.%s.search.paths = /apex/%s/${LIB}\n", ns, ents[i].module);
             fprintf(f, "namespace.%s.permitted.paths = /apex/%s\n", ns, ents[i].module);
+            fprintf(f, "namespace.%s.permitted.paths += %s/apex/%s\n", ns, root, ents[i].module);
+            if (alt[0]) fprintf(f, "namespace.%s.permitted.paths += %s/apex/%s\n", ns, alt, ents[i].module);
             fprintf(f, "namespace.%s.links = default\n", ns);
+            fprintf(f, "namespace.%s.link.default.allow_all_shared_libs = true\n", ns);
         }
         fprintf(f, "\n");
     }
@@ -578,6 +616,8 @@ int fd_write_linker_config(const char *root, char *err, size_t err_len) {
         fprintf(f, "namespace.default.permitted.paths = /apex\n");
         fprintf(f, "namespace.default.permitted.paths += /system\n");
         fprintf(f, "namespace.default.permitted.paths += /system_ext\n");
+        fprintf(f, "namespace.default.permitted.paths += %s\n", root);
+        if (alt[0]) fprintf(f, "namespace.default.permitted.paths += %s\n", alt);
         fprintf(f, "namespace.default.links = default\n\n");
     }
     fprintf(f, "[apex]\n");
@@ -597,6 +637,8 @@ int fd_write_linker_config(const char *root, char *err, size_t err_len) {
     fprintf(f, "namespace.default.permitted.paths += /system\n");
     fprintf(f, "namespace.default.permitted.paths += /system_ext\n");
     fprintf(f, "namespace.default.permitted.paths += /product\n");
+    fprintf(f, "namespace.default.permitted.paths += %s\n", root);
+    if (alt[0]) fprintf(f, "namespace.default.permitted.paths += %s\n", alt);
     fprintf(f, "namespace.default.links = default\n");
     fclose(f);
     return fd_install_linker_config(gen, root, err, err_len);

@@ -563,6 +563,15 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         diag(root, "linker config ready");
         fd_sandbox_end();
     }
+    if (guest_readable(root, "/system/bin/linker64") || guest_readable(root, "/apex/com.android.runtime/bin/linker64")) {
+        const char *linker = guest_readable(root, "/system/bin/linker64")
+            ? "/system/bin/linker64" : "/apex/com.android.runtime/bin/linker64";
+        char *largs[] = { (char *)linker, (char *)"--list", (char *)"/system/bin/surfaceflinger", NULL };
+        setenv("LD_DEBUG", "all", 1);
+        pid_t lp = spawn_argv(runtime_path, root, largs, "linker-list.log", -1);
+        report_child(root, "linker-list", lp, "linker-list.log", 1500);
+        unsetenv("LD_DEBUG");
+    }
 
     set_status(root, "starting binder");
     paint_status(root);

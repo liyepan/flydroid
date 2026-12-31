@@ -265,6 +265,87 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     return real_mmap(addr, len, prot, flags, fd, off);
 }
 
+static void untranslate(char *buf, size_t n) {
+    if (!buf || !g_root[0] || n == 0) return;
+    buf[n < 1023 ? n : 1023] = 0;
+    const char *prefs[2];
+    char alt[512];
+    alt[0] = 0;
+    if (!strncmp(g_root, "/data/data/", 11)) snprintf(alt, sizeof(alt), "/data/user/0/%s", g_root + 11);
+    else if (!strncmp(g_root, "/data/user/0/", 13)) snprintf(alt, sizeof(alt), "/data/data/%s", g_root + 13);
+    prefs[0] = g_root;
+    prefs[1] = alt;
+    for (int i = 0; i < 2; i++) {
+        if (!prefs[i][0]) continue;
+        size_t plen = strlen(prefs[i]);
+        if (strncmp(buf, prefs[i], plen)) continue;
+        if (buf[plen] != 0 && buf[plen] != '/') continue;
+        if (buf[plen] == 0) snprintf(buf, 1024, "/");
+        else memmove(buf, buf + plen, strlen(buf + plen) + 1);
+        return;
+    }
+}
+
+ssize_t readlink(const char *path, char *buf, size_t bufsiz) {
+    static ssize_t (*real_readlink)(const char *, char *, size_t);
+    if (!real_readlink) real_readlink = dlsym(RTLD_NEXT, "readlink");
+    char real[1280];
+    if (path && path[0] == '/') rewrite(path, real, sizeof(real));
+    else snprintf(real, sizeof(real), "%s", path ? path : "");
+    const char *exe = getenv("FLYDROID_EXE");
+    if (exe && exe[0] && path && (!strcmp(path, "/proc/self/exe") || !strcmp(path, "/proc/thread-self/exe"))) {
+        size_t n = strlen(exe);
+        if (n > bufsiz) n = bufsiz;
+        memcpy(buf, exe, n);
+        return (ssize_t)n;
+    }
+    ssize_t n = real_readlink(real, buf, bufsiz);
+    if (n <= 0 || !buf) return n;
+    char tmp[1024];
+    size_t copy = (size_t)n < sizeof(tmp) - 1 ? (size_t)n : sizeof(tmp) - 1;
+    memcpy(tmp, buf, copy);
+    tmp[copy] = 0;
+    untranslate(tmp, copy);
+    size_t out = strlen(tmp);
+    if (out > bufsiz) out = bufsiz;
+    memcpy(buf, tmp, out);
+    return (ssize_t)out;
+}
+
+ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz) {
+    static ssize_t (*real_readlinkat)(int, const char *, char *, size_t);
+    if (!real_readlinkat) real_readlinkat = dlsym(RTLD_NEXT, "readlinkat");
+    char real[1280];
+    if (path && path[0] == '/') rewrite(path, real, sizeof(real));
+    else snprintf(real, sizeof(real), "%s", path ? path : "");
+    const char *exe = getenv("FLYDROID_EXE");
+    if (exe && exe[0] && path && (!strcmp(path, "/proc/self/exe") || !strcmp(path, "/proc/thread-self/exe"))) {
+        size_t n = strlen(exe);
+        if (n > bufsiz) n = bufsiz;
+        memcpy(buf, exe, n);
+        return (ssize_t)n;
+    }
+    ssize_t n = real_readlinkat(dirfd, real, buf, bufsiz);
+    if (n <= 0 || !buf) return n;
+    char tmp[1024];
+    size_t copy = (size_t)n < sizeof(tmp) - 1 ? (size_t)n : sizeof(tmp) - 1;
+    memcpy(tmp, buf, copy);
+    tmp[copy] = 0;
+    untranslate(tmp, copy);
+    size_t out = strlen(tmp);
+    if (out > bufsiz) out = bufsiz;
+    memcpy(buf, tmp, out);
+    return (ssize_t)out;
+}
+
+char *getcwd(char *buf, size_t size) {
+    static char *(*real_getcwd)(char *, size_t);
+    if (!real_getcwd) real_getcwd = dlsym(RTLD_NEXT, "getcwd");
+    char *got = real_getcwd(buf, size);
+    if (got) untranslate(got, strlen(got));
+    return got;
+}
+
 int close(int fd) {
     static int (*real_close)(int);
     if (!real_close) real_close = dlsym(RTLD_NEXT, "close");

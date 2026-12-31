@@ -275,7 +275,7 @@ private fun FlydroidApp() {
                         .filter { !it.contains("SIGSYS") }
                     services = lines.joinToString("\n")
                     val counted = lines.filter {
-                        !it.startsWith("probe ") && !it.startsWith("linkerconfig ")
+                        !it.startsWith("probe ") && !it.startsWith("linkerconfig ") && !it.startsWith("linker-list ")
                     }
                     val total = counted.size
                     val up = counted.count { it.contains("still running") }

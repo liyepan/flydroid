@@ -10,9 +10,12 @@ BZSRC := $(BZ)/bzlib.c $(BZ)/decompress.c $(BZ)/huffman.c $(BZ)/crctable.c $(BZ)
 .PHONY: all clean test
 all: fd_host fd_rt
 
-test: fd_host
+test: fd_host fd_rt
 	$(CC) $(CFLAGS) -o /tmp/test_sandbox tools/test_sandbox.c native/fd_fs.c
 	/tmp/test_sandbox
+	./fd_rt /tmp/fw/guest/root --untranslate /tmp/fw/guest/root/system/bin/surfaceflinger | grep -qx /system/bin/surfaceflinger
+	./fd_rt /data/data/com.flydroid.app/files/guest/root --untranslate /data/user/0/com.flydroid.app/files/guest/root/system/lib64/libxml2.so | grep -qx /system/lib64/libxml2.so
+	sh tools/test_linker_section.sh
 
 fd_host: tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_apex.c native/fd_fs.c native/fd_props.c native/fd_display.c
 	$(CC) $(CFLAGS) -pthread -o $@ tools/fd_host.c native/fd_archive.c native/fd_erofs.c native/fd_ext4.c native/fd_lz4.c native/fd_boot.c native/fd_apex.c native/fd_fs.c native/fd_props.c native/fd_display.c $(XZSRC) $(BZSRC) -lz

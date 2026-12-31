@@ -107,6 +107,8 @@
 #define NR_memfd_create 279
 #define NR_read 63
 #define NR_lseek 62
+#define NR_getcwd 17
+#define NR_pread64 67
 #define NR_kill 129
 #elif defined(__x86_64__)
 #define NR_open 2
@@ -188,12 +190,15 @@
 #define NR_memfd_create 319
 #define NR_read 0
 #define NR_lseek 8
+#define NR_getcwd 79
+#define NR_pread64 17
 #define NR_kill 62
 #else
 #error unsupported arch
 #endif
 
 static char g_root[512];
+static char g_exe[512];
 static char g_rt[512];
 static char g_native[512];
 static char g_allow[12][512];
@@ -525,6 +530,155 @@ static int redirect_fly_lib(const char *in, char *out, size_t out_len) {
     return 1;
 }
 
+static int path_prefix(const char *path, const char *pre) {
+    size_t n = strlen(pre);
+    if (!n || strncmp(path, pre, n)) return 0;
+    return path[n] == 0 || path[n] == '/';
+}
+
+static void alt_root(char *alt, size_t alt_len) {
+    alt[0] = 0;
+    if (!strncmp(g_root, "/data/data/", 11)) snprintf(alt, alt_len, "/data/user/0/%s", g_root + 11);
+    else if (!strncmp(g_root, "/data/user/0/", 13)) snprintf(alt, alt_len, "/data/data/%s", g_root + 13);
+}
+
+/* Kernel realpaths are host paths. The guest linker matches dir.* and
+ * permitted.paths against those, so map the guest-root prefix back. */
+static void guest_from_host(const char *in, char *out, size_t out_len) {
+    if (!in) {
+        if (out_len) out[0] = 0;
+        return;
+    }
+    char alt[512];
+    alt_root(alt, sizeof(alt));
+    const char *prefs[2] = { g_root, alt };
+    for (int i = 0; i < 2; i++) {
+        if (!prefs[i][0] || !path_prefix(in, prefs[i])) continue;
+        const char *rest = in + strlen(prefs[i]);
+        if (!rest[0]) snprintf(out, out_len, "/");
+        else snprintf(out, out_len, "%s", rest);
+        return;
+    }
+    snprintf(out, out_len, "%s", in);
+}
+
+static int is_exe_link(const char *path) {
+    if (!path) return 0;
+    if (!strcmp(path, "/proc/self/exe") || !strcmp(path, "/proc/thread-self/exe")) return 1;
+    if (strncmp(path, "/proc/", 6)) return 0;
+    char *end = NULL;
+    long pid = strtol(path + 6, &end, 10);
+    if (!end || strcmp(end, "/exe")) return 0;
+    return pid == raw6(NR_getpid, 0, 0, 0, 0, 0, 0);
+}
+
+static long copy_link_result(char *buf, size_t bufsiz, const char *text) {
+    size_t n = strlen(text);
+    if (n > bufsiz) n = bufsiz;
+    memcpy(buf, text, n);
+    return (long)n;
+}
+
+#define MAPS_MAX 8
+static int g_maps_fd[MAPS_MAX];
+static char *g_maps_buf[MAPS_MAX];
+static size_t g_maps_len[MAPS_MAX];
+static size_t g_maps_off[MAPS_MAX];
+static int g_maps_ready;
+
+static void maps_init(void) {
+    if (g_maps_ready) return;
+    for (int i = 0; i < MAPS_MAX; i++) g_maps_fd[i] = -1;
+    g_maps_ready = 1;
+}
+
+static int maps_slot(int fd) {
+    maps_init();
+    for (int i = 0; i < MAPS_MAX; i++) if (g_maps_fd[i] == fd) return i;
+    return -1;
+}
+
+static void maps_forget(int fd) {
+    int slot = maps_slot(fd);
+    if (slot < 0) return;
+    if (g_maps_buf[slot]) raw6(NR_munmap, (long)g_maps_buf[slot], g_maps_len[slot] + 1, 0, 0, 0, 0);
+    g_maps_fd[slot] = -1;
+    g_maps_buf[slot] = NULL;
+}
+
+static int fd_is_maps(int fd) {
+    char link[64], target[256];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    long n = raw6(NR_readlinkat, AT_FDCWD, (long)link, (long)target, sizeof(target) - 1, 0, 0);
+    if (n <= 0) return 0;
+    target[n] = 0;
+    size_t len = strlen(target);
+    return len >= 5 && !strcmp(target + len - 5, "/maps") && strstr(target, "/proc/");
+}
+
+static void rewrite_maps(char *buf, size_t *len) {
+    char alt[512];
+    alt_root(alt, sizeof(alt));
+    const char *prefs[2] = { g_root, alt };
+    for (int p = 0; p < 2; p++) {
+        if (!prefs[p][0]) continue;
+        size_t plen = strlen(prefs[p]);
+        char *src = buf;
+        char *dst = buf;
+        char *end = buf + *len;
+        while (src < end) {
+            if ((size_t)(end - src) >= plen && !strncmp(src, prefs[p], plen)
+                && (src + plen == end || src[plen] == '/' || src[plen] == '\n' || src[plen] == ' ')) {
+                src += plen;
+                if (src == end || src[0] == '\n' || src[0] == ' ') *dst++ = '/';
+                continue;
+            }
+            *dst++ = *src++;
+        }
+        *len = (size_t)(dst - buf);
+        buf[*len] = 0;
+    }
+}
+
+static int maps_load(int fd) {
+    int slot = maps_slot(fd);
+    if (slot >= 0) return slot;
+    maps_init();
+    for (int i = 0; i < MAPS_MAX; i++) {
+        if (g_maps_fd[i] >= 0) continue;
+        size_t cap = 256 * 1024;
+        char *buf = (char *)raw6(NR_mmap, 0, (long)cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (buf == MAP_FAILED) return -1;
+        size_t got = 0;
+        raw6(NR_lseek, fd, 0, SEEK_SET, 0, 0, 0);
+        while (got + 1 < cap) {
+            long n = raw6(NR_read, fd, (long)(buf + got), (long)(cap - got - 1), 0, 0, 0);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        buf[got] = 0;
+        rewrite_maps(buf, &got);
+        g_maps_fd[i] = fd;
+        g_maps_buf[i] = buf;
+        g_maps_len[i] = got;
+        g_maps_off[i] = 0;
+        return i;
+    }
+    return -1;
+}
+
+static long maps_read(int fd, char *buf, size_t count, long offset, int use_offset) {
+    int slot = maps_load(fd);
+    if (slot < 0) return -1;
+    size_t off = use_offset ? (size_t)offset : g_maps_off[slot];
+    if (off > g_maps_len[slot]) off = g_maps_len[slot];
+    size_t n = g_maps_len[slot] - off;
+    if (n > count) n = count;
+    memcpy(buf, g_maps_buf[slot] + off, n);
+    if (!use_offset) g_maps_off[slot] = off + n;
+    return (long)n;
+}
+
 static void guest_path(const char *in, char *out, size_t out_len) {
     if (!in || in[0] != '/') {
         snprintf(out, out_len, "%s", in ? in : "");
@@ -680,9 +834,58 @@ static long dispatch(long nr, long *a) {
         int mode = how ? (int)how[1] : 0;
         return handle_open_path((int)a[0], (const char *)a[1], flags, mode);
     }
-    case NR_readlinkat:
-        guest_path((const char *)a[1], real, sizeof(real));
-        return raw6(NR_readlinkat, a[0], (long)real, a[2], a[3], 0, 0);
+    case NR_readlinkat: {
+        const char *path = (const char *)a[1];
+        char *buf = (char *)a[2];
+        size_t bufsiz = (size_t)a[3];
+        if (is_exe_link(path) && g_exe[0] && buf && bufsiz) return copy_link_result(buf, bufsiz, g_exe);
+        guest_path(path, real, sizeof(real));
+        long n = raw6(NR_readlinkat, a[0], (long)real, a[2], a[3], 0, 0);
+        if (n <= 0 || !buf) return n;
+        char tmp[1024];
+        size_t copy = (size_t)n < sizeof(tmp) - 1 ? (size_t)n : sizeof(tmp) - 1;
+        memcpy(tmp, buf, copy);
+        tmp[copy] = 0;
+        char *deleted = strstr(tmp, " (deleted)");
+        if (deleted) *deleted = 0;
+        char guest[1024];
+        guest_from_host(tmp, guest, sizeof(guest));
+        if (deleted) {
+            size_t gl = strlen(guest);
+            snprintf(guest + gl, sizeof(guest) - gl, " (deleted)");
+        }
+        return copy_link_result(buf, bufsiz, guest);
+    }
+    case NR_getcwd: {
+        char *buf = (char *)a[0];
+        size_t size = (size_t)a[1];
+        long n = raw6(NR_getcwd, a[0], a[1], 0, 0, 0, 0);
+        if (n <= 0 || !buf) return n;
+        char guest[1024];
+        guest_from_host(buf, guest, sizeof(guest));
+        size_t need = strlen(guest) + 1;
+        if (need > size) return -ERANGE;
+        memcpy(buf, guest, need);
+        return (long)need;
+    }
+    case NR_read:
+        if (fd_is_maps((int)a[0])) return maps_read((int)a[0], (char *)a[1], (size_t)a[2], 0, 0);
+        return raw6(NR_read, a[0], a[1], a[2], 0, 0, 0);
+    case NR_pread64:
+        if (fd_is_maps((int)a[0])) return maps_read((int)a[0], (char *)a[1], (size_t)a[2], a[3], 1);
+        return raw6(NR_pread64, a[0], a[1], a[2], a[3], 0, 0);
+    case NR_lseek: {
+        int slot = maps_slot((int)a[0]);
+        if (slot >= 0) {
+            long off = a[1];
+            if (a[2] == SEEK_CUR) off += (long)g_maps_off[slot];
+            else if (a[2] == SEEK_END) off += (long)g_maps_len[slot];
+            if (off < 0) return -EINVAL;
+            g_maps_off[slot] = (size_t)off;
+            return off;
+        }
+        return raw6(NR_lseek, a[0], a[1], a[2], 0, 0, 0);
+    }
     case NR_mkdirat:
         guest_path((const char *)a[1], real, sizeof(real));
         return raw6(NR_mkdirat, a[0], (long)real, a[2], 0, 0, 0);
@@ -714,6 +917,7 @@ static long dispatch(long nr, long *a) {
     }
     case NR_close:
         if ((int)a[0] == g_logfd) return 0;
+        maps_forget((int)a[0]);
         if (fd_binder_is_fd((int)a[0])) {
             fd_binder_close((int)a[0]);
             return 0;
@@ -1024,7 +1228,7 @@ static int syscall_handled(long nr) {
     case NR_setuid: case NR_setgid: case NR_setreuid: case NR_setregid:
     case NR_setresuid: case NR_setresgid: case NR_setfsuid: case NR_setfsgid:
     case NR_setgroups: case NR_openat: case NR_faccessat: case NR_faccessat2:
-    case NR_newfstatat: case NR_statx: case NR_openat2: case NR_readlinkat:
+    case NR_newfstatat: case NR_statx: case NR_openat2:     case NR_readlinkat: case NR_getcwd: case NR_read: case NR_pread64: case NR_lseek:
     case NR_mkdirat: case NR_unlinkat: case NR_symlinkat: case NR_renameat:
     case NR_ioctl: case NR_mmap: case NR_close: case NR_mount: case NR_umount2:
     case NR_chroot: case NR_reboot: case NR_execve: case NR_prctl:
@@ -1166,7 +1370,8 @@ static int install_seccomp(void) {
         NR_openat, NR_getuid, NR_geteuid, NR_getgid, NR_getegid, NR_setuid, NR_setgid,
         NR_setreuid, NR_setregid, NR_setresuid, NR_setresgid, NR_setfsuid, NR_setfsgid, NR_setgroups,
         NR_faccessat, NR_faccessat2, NR_newfstatat, NR_statx, NR_openat2,
-        NR_readlinkat, NR_mkdirat, NR_unlinkat, NR_symlinkat, NR_renameat,
+        NR_readlinkat, NR_getcwd, NR_read, NR_pread64, NR_lseek,
+        NR_mkdirat, NR_unlinkat, NR_symlinkat, NR_renameat,
         NR_ioctl, NR_mmap, NR_close, NR_mount, NR_umount2, NR_chroot, NR_reboot, NR_execve,
         NR_prctl, NR_capget, NR_capset, NR_unshare, NR_setns, NR_swapon, NR_swapoff,
         NR_sethostname, NR_setdomainname, NR_init_module, NR_delete_module, NR_keyctl,
@@ -1393,6 +1598,12 @@ int main(int argc, char **argv) {
         puts(out);
         return 0;
     }
+    if (!strcmp(argv[2], "--untranslate") && argc >= 4) {
+        char out[1024];
+        guest_from_host(argv[3], out, sizeof(out));
+        puts(out);
+        return 0;
+    }
     if (!strcmp(argv[2], "--binderd")) return fd_binderd_main(g_root);
     if (!strcmp(argv[2], "--props")) return fd_props_serve(g_root);
     if (!strcmp(argv[2], "--composer")) return fd_composer_serve(g_root);
@@ -1427,6 +1638,13 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    snprintf(g_exe, sizeof(g_exe), "%s", argv[2]);
+    if (g_exe[0] != '/') {
+        char resolved[1024];
+        guest_from_host(g_exe, resolved, sizeof(resolved));
+        snprintf(g_exe, sizeof(g_exe), "%s", resolved);
+    }
+
     char prog[1024];
     guest_path(argv[2], prog, sizeof(prog));
     if (access(prog, R_OK)) snprintf(prog, sizeof(prog), "%s", argv[2]);
@@ -1459,7 +1677,7 @@ int main(int argc, char **argv) {
     if (stack == MAP_FAILED) return 127;
     uint8_t *sp = stack + stack_size;
     char *gargv[64];
-    gargv[0] = argv[2];
+    gargv[0] = g_exe[0] ? g_exe : argv[2];
     for (int i = 1; i < gargc; i++) gargv[i] = argv[i + 2];
     uint64_t argv_ptr[64];
     for (int i = gargc - 1; i >= 0; i--) {
@@ -1475,7 +1693,7 @@ int main(int argc, char **argv) {
     memcpy(sp, rnd, 16);
     uint64_t at_random = (uint64_t)sp;
 
-    char envbuf[10][768];
+    char envbuf[12][768];
     snprintf(envbuf[0], sizeof(envbuf[0]), "PATH=/system/bin:/vendor/bin");
     snprintf(envbuf[1], sizeof(envbuf[1]), "ANDROID_ROOT=/system");
     snprintf(envbuf[2], sizeof(envbuf[2]), "ANDROID_DATA=/data");
@@ -1488,8 +1706,13 @@ int main(int argc, char **argv) {
     const char *zsock = getenv("ANDROID_SOCKET_zygote");
     int envc = 9;
     if (zsock && zsock[0]) {
-        snprintf(envbuf[9], sizeof(envbuf[9]), "ANDROID_SOCKET_zygote=%s", zsock);
-        envc = 10;
+        snprintf(envbuf[envc], sizeof(envbuf[envc]), "ANDROID_SOCKET_zygote=%s", zsock);
+        envc++;
+    }
+    const char *ld_debug = getenv("LD_DEBUG");
+    if (ld_debug && ld_debug[0] && envc < 12) {
+        snprintf(envbuf[envc], sizeof(envbuf[envc]), "LD_DEBUG=%s", ld_debug);
+        envc++;
     }
     /* Guest path, redirected to nativeLibraryDir. A host /data/app path would be
      * rewritten into the guest root and the linker would not find the library. */
@@ -1497,7 +1720,7 @@ int main(int argc, char **argv) {
     const char *hook = getenv("FLYDROID_HOOK");
     if (hook && hook[0]) snprintf(preload, sizeof(preload), "LD_PRELOAD=%s", hook);
     else snprintf(preload, sizeof(preload), "LD_PRELOAD=/fly/lib/libfd_hook.so");
-    uint64_t env_ptr[12];
+    uint64_t env_ptr[14];
     size_t plen = strlen(preload) + 1;
     sp -= plen;
     memcpy(sp, preload, plen);
@@ -1526,8 +1749,14 @@ int main(int argc, char **argv) {
         25, at_random,
         16, 0,
         17, 100,
+        31, 0,
         0, 0
     };
+    /* AT_EXECFN: guest path, not the host fd_rt binary. */
+    size_t exe_len = strlen(g_exe) + 1;
+    sp -= exe_len;
+    memcpy(sp, g_exe, exe_len);
+    aux[31] = (uint64_t)sp;
     int auxc = (int)(sizeof(aux) / sizeof(aux[0]));
     size_t words = 1 + (size_t)gargc + 1 + (size_t)envc + 1 + 1 + (size_t)auxc;
     sp -= words * 8 + 64;
@@ -1541,6 +1770,7 @@ int main(int argc, char **argv) {
     *w++ = 0;
     for (int i = 0; i < auxc; i++) *w++ = aux[i];
 
+    setenv("FLYDROID_EXE", g_exe, 1);
     if (install_seccomp()) {
         fprintf(stderr, "fd_rt: seccomp SIGSYS trap failed: %s\n", strerror(errno));
         fprintf(stderr, "fd_rt: seccomp user-notify not used\n");
