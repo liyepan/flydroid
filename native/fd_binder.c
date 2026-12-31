@@ -689,6 +689,11 @@ long fd_binder_ioctl(int fd, unsigned long cmd, unsigned long arg) {
         return 0;
     }
     if (cmd == BINDER_SET_MAX_THREADS || cmd == BINDER_THREAD_EXIT) return 0;
+    if (cmd != BINDER_WRITE_READ && cmd != BINDER_SET_CONTEXT_MGR && cmd != BINDER_SET_CONTEXT_MGR_EXT
+        && cmd != BINDER_VERSION) {
+        /* ENABLE_ONEWAY_SPAM_DETECTION and similar setup ioctls. */
+        return 0;
+    }
     if (cmd == BINDER_SET_CONTEXT_MGR || cmd == BINDER_SET_CONTEXT_MGR_EXT) {
         pthread_mutex_lock(&b->mu);
         struct msg_hdr h;

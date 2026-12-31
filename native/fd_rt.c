@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -89,6 +90,22 @@
 #define NR_request_key 218
 #define NR_finit_module 273
 #define NR_bpf 280
+#define NR_clone 220
+#define NR_clone3 435
+#define NR_ppoll 73
+#define NR_pselect6 72
+#define NR_epoll_pwait 22
+#define NR_epoll_pwait2 441
+#define NR_rt_sigsuspend 133
+#define NR_sigaltstack 132
+#define NR_fsync 82
+#define NR_getpid 172
+#define NR_getxattr 8
+#define NR_lgetxattr 9
+#define NR_memfd_create 279
+#define NR_read 63
+#define NR_lseek 62
+#define NR_kill 129
 #elif defined(__x86_64__)
 #define NR_open 2
 #define NR_openat 257
@@ -154,6 +171,22 @@
 #define NR_request_key 249
 #define NR_finit_module 313
 #define NR_bpf 321
+#define NR_clone 56
+#define NR_clone3 435
+#define NR_ppoll 271
+#define NR_pselect6 270
+#define NR_epoll_pwait 281
+#define NR_epoll_pwait2 441
+#define NR_rt_sigsuspend 130
+#define NR_sigaltstack 131
+#define NR_fsync 74
+#define NR_getpid 39
+#define NR_getxattr 191
+#define NR_lgetxattr 192
+#define NR_memfd_create 319
+#define NR_read 0
+#define NR_lseek 8
+#define NR_kill 62
 #else
 #error unsupported arch
 #endif
@@ -195,6 +228,14 @@ __asm__(
 "  mov x5, x6\n"
 "  svc #0\n"
 "  ret\n"
+".global fd_raw_clone\n"
+"fd_raw_clone:\n"
+"  mov x8, #220\n"
+"  svc #0\n"
+"  cbnz x0, 1f\n"
+"  b fd_clone_child_fixup\n"
+"1:\n"
+"  ret\n"
 ".global fd_raw_syscall_end\n"
 "fd_raw_syscall_end:\n"
 );
@@ -212,13 +253,171 @@ __asm__(
 "  mov 8(%rsp), %r9\n"
 "  syscall\n"
 "  ret\n"
+".global fd_raw_clone\n"
+"fd_raw_clone:\n"
+"  mov $56, %eax\n"
+"  mov %rcx, %r10\n"
+"  syscall\n"
+"  test %rax, %rax\n"
+"  jnz 1f\n"
+"  jmp fd_clone_child_fixup\n"
+"1:\n"
+"  ret\n"
 ".global fd_raw_syscall_end\n"
 "fd_raw_syscall_end:\n"
 );
 #endif
 
+long fd_raw_clone(long flags, long stack, long ptid, long tls_or_ctid, long ctid_or_tls);
+void fd_clone_child_fixup(void);
+
 static long raw6(long n, long a, long b, long c, long d, long e, long f) {
     return fd_raw_syscall(n, a, b, c, d, e, f);
+}
+
+static int g_logfd = -1;
+static __thread char g_altstack[65536];
+static __thread int g_alt_ready;
+
+struct fd_saved_regs {
+    uint64_t r[31];
+    uint64_t sp, pc;
+};
+static struct fd_saved_regs g_saved;
+static unsigned long g_clone_stack;
+
+static void raw_write_all(int fd, const char *s, int n) {
+    if (fd < 0 || n <= 0) return;
+    raw6(NR_write, fd, (long)s, n, 0, 0, 0);
+}
+
+static void log_line(const char *s, int n) {
+    raw_write_all(2, s, n);
+    if (g_logfd >= 0) {
+        raw_write_all(g_logfd, s, n);
+        raw6(NR_fsync, g_logfd, 0, 0, 0, 0, 0);
+    }
+}
+
+static void log_text(const char *s) {
+    int n = 0;
+    while (s[n]) n++;
+    log_line(s, n);
+}
+
+static void open_logfd(void) {
+    if (g_logfd >= 0 || !g_root[0]) return;
+    char path[640];
+    snprintf(path, sizeof(path), "%s/fly/sigsys.log", g_root);
+    long fd = raw6(NR_openat, AT_FDCWD, (long)path, O_CREAT | O_APPEND | O_WRONLY | O_CLOEXEC, 0644, 0, 0);
+    if (fd >= 0) g_logfd = (int)fd;
+}
+
+void fd_install_altstack(void) {
+    if (g_alt_ready) return;
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = g_altstack;
+    ss.ss_size = sizeof(g_altstack);
+    if (raw6(NR_sigaltstack, (long)&ss, 0, 0, 0, 0, 0) == 0) g_alt_ready = 1;
+}
+
+static void unblock_sigsys(void) {
+    unsigned long set = 1ul << (SIGSYS - 1);
+    raw6(NR_rt_sigprocmask, SIG_UNBLOCK, (long)&set, 0, 8, 0, 0);
+}
+
+static unsigned long strip_sigsys_mask(unsigned long mask) {
+    return mask & ~(1ul << (SIGSYS - 1));
+}
+
+static int selinux_attr_path(const char *path) {
+    if (!path) return 0;
+    if (!strncmp(path, "/proc/self/attr/", 16) || !strncmp(path, "/proc/thread-self/attr/", 23)) return 1;
+    return !strcmp(path, "/sys/fs/selinux/access") || !strcmp(path, "/sys/fs/selinux/context")
+        || !strcmp(path, "/sys/fs/selinux/enforce") || !strcmp(path, "/sys/fs/selinux/status")
+        || !strcmp(path, "/sys/fs/selinux/policyvers");
+}
+
+static const char *selinux_body(const char *path) {
+    if (path && strstr(path, "enforce")) return "1\n";
+    if (path && strstr(path, "policyvers")) return "33\n";
+    if (path && (strstr(path, "/access") || strstr(path, "/context"))) return "1 1 1 1 0 0\n";
+    return "u:r:servicemanager:s0";
+}
+
+static long open_selinux(const char *path) {
+    long fd = raw6(NR_memfd_create, (long)"selinux", 0, 0, 0, 0, 0);
+    if (fd < 0) return fd;
+    const char *body = selinux_body(path);
+    int n = 0;
+    while (body[n]) n++;
+    raw6(NR_write, fd, (long)body, n, 0, 0, 0);
+    /* status is mmapped; give it a small zeroed page with enforcing=1. */
+    if (path && strstr(path, "/status")) {
+        uint32_t st[5] = { 1, 1, 1, 0, 0 };
+        raw6(NR_write, fd, (long)st, (long)sizeof(st), 0, 0, 0);
+    }
+    raw6(NR_lseek, fd, 0, 0, 0, 0, 0);
+    return fd;
+}
+
+void fd_clone_child_fixup(void) {
+    /* Kernel already placed the child on its new stack with x0/rax = 0.
+     * Resume at the guest PC saved when SIGSYS trapped the clone. */
+    unsigned long sp = g_clone_stack ? (g_clone_stack & ~15ul) : g_saved.sp;
+    uint64_t pc = g_saved.pc;
+#if defined(__aarch64__)
+    __asm__ volatile(
+        "mov x9, %0\n"
+        "ldp x1, x2, [x9, #8]\n"
+        "ldp x3, x4, [x9, #24]\n"
+        "ldp x5, x6, [x9, #40]\n"
+        "ldp x7, x8, [x9, #56]\n"
+        "ldp x10, x11, [x9, #80]\n"
+        "ldp x12, x13, [x9, #96]\n"
+        "ldp x14, x15, [x9, #112]\n"
+        "ldp x16, x17, [x9, #128]\n"
+        "ldp x18, x19, [x9, #144]\n"
+        "ldp x20, x21, [x9, #160]\n"
+        "ldp x22, x23, [x9, #176]\n"
+        "ldp x24, x25, [x9, #192]\n"
+        "ldp x26, x27, [x9, #208]\n"
+        "ldp x28, x29, [x9, #224]\n"
+        "ldr x30, [x9, #240]\n"
+        "ldr x9, [x9, #72]\n"
+        "mov sp, %1\n"
+        "mov x0, #0\n"
+        "br %2\n"
+        :
+        : "r"(g_saved.r), "r"(sp), "r"(pc)
+        : "memory");
+#elif defined(__x86_64__)
+    /* Restore the guest register file, then resume after the trapped clone. */
+    __asm__ volatile(
+        "mov %0, %%rax\n"
+        "mov 32(%%rax), %%r12\n"
+        "mov 40(%%rax), %%r13\n"
+        "mov 48(%%rax), %%r14\n"
+        "mov 56(%%rax), %%r15\n"
+        "mov 64(%%rax), %%rdi\n"
+        "mov 72(%%rax), %%rsi\n"
+        "mov 80(%%rax), %%rbp\n"
+        "mov 88(%%rax), %%rbx\n"
+        "mov 96(%%rax), %%rdx\n"
+        "mov 0(%%rax), %%r8\n"
+        "mov 8(%%rax), %%r9\n"
+        "mov 16(%%rax), %%r10\n"
+        "mov 24(%%rax), %%r11\n"
+        "mov 112(%%rax), %%rcx\n"
+        "mov %1, %%rsp\n"
+        "xor %%eax, %%eax\n"
+        "jmp *%2\n"
+        :
+        : "r"(g_saved.r), "r"(sp), "r"(pc)
+        : "memory");
+#endif
+    __builtin_unreachable();
 }
 
 static int starts_with(const char *s, const char *p) {
@@ -370,6 +569,7 @@ static long handle_open_path(int dirfd, const char *path, int flags, int mode) {
         int fd = fd_binder_open(g_root, path);
         return fd < 0 ? -ENOENT : fd;
     }
+    if (path && path[0] == '/' && selinux_attr_path(path)) return open_selinux(path);
     char real[1024];
     guest_path(path, real, sizeof(real));
     return raw6(NR_openat, dirfd, (long)real, flags, mode, 0, 0);
@@ -391,12 +591,20 @@ static long dispatch(long nr, long *a) {
     case NR_openat:
         return handle_open_path((int)a[0], (const char *)a[1], (int)a[2], (int)a[3]);
     case NR_faccessat:
+        if (selinux_attr_path((const char *)a[1])) return 0;
         guest_path((const char *)a[1], real, sizeof(real));
         return raw6(NR_faccessat, a[0], (long)real, a[2], a[3], 0, 0);
     case NR_faccessat2:
         guest_path((const char *)a[1], real, sizeof(real));
         return raw6(NR_faccessat2, a[0], (long)real, a[2], a[3], 0, 0);
     case NR_newfstatat:
+        if (selinux_attr_path((const char *)a[1]) && a[2]) {
+            struct stat *st = (struct stat *)a[2];
+            memset(st, 0, sizeof(*st));
+            st->st_mode = S_IFREG | 0644;
+            st->st_size = 64;
+            return 0;
+        }
         guest_path((const char *)a[1], real, sizeof(real));
         return raw6(NR_newfstatat, a[0], (long)real, a[2], a[3], 0, 0);
     case NR_statx:
@@ -440,6 +648,7 @@ static long dispatch(long nr, long *a) {
         return raw6(NR_mmap, a[0], a[1], a[2], a[3], a[4], a[5]);
     }
     case NR_close:
+        if ((int)a[0] == g_logfd) return 0;
         if (fd_binder_is_fd((int)a[0])) {
             fd_binder_close((int)a[0]);
             return 0;
@@ -524,6 +733,14 @@ static long dispatch(long nr, long *a) {
             }
             return 0;
         }
+        if (a[1]) {
+            struct fd_ksigaction copy;
+            memcpy(&copy, (const void *)a[1], sizeof(copy));
+            unsigned long before = copy.mask;
+            copy.mask = strip_sigsys_mask(copy.mask);
+            if (copy.mask != before) log_text("SIGSYS while masked: stripped from sa_mask\n");
+            return raw6(NR_rt_sigaction, a[0], (long)&copy, a[2], a[3] ? a[3] : 8, 0, 0);
+        }
         return raw6(NR_rt_sigaction, a[0], a[1], a[2], a[3] ? a[3] : 8, 0, 0);
     }
     case NR_rt_sigprocmask: {
@@ -532,11 +749,92 @@ static long dispatch(long nr, long *a) {
         const unsigned long *in = (const unsigned long *)a[1];
         unsigned long *use = (unsigned long *)a[1];
         if (in && ((int)a[0] == SIG_BLOCK || (int)a[0] == SIG_SETMASK)) {
-            setbuf = *in;
-            setbuf &= ~(1ul << (SIGSYS - 1));
+            setbuf = strip_sigsys_mask(*in);
+            if (setbuf != *in) log_text("SIGSYS while masked: stripped from sigprocmask\n");
             use = &setbuf;
         }
-        return raw6(NR_rt_sigprocmask, a[0], (long)use, a[2], a[3], 0, 0);
+        return raw6(NR_rt_sigprocmask, a[0], (long)use, a[2], a[3] ? a[3] : 8, 0, 0);
+    }
+    case NR_rt_sigsuspend: {
+        unsigned long setbuf = a[0] ? strip_sigsys_mask(*(const unsigned long *)a[0]) : 0;
+        return raw6(NR_rt_sigsuspend, (long)&setbuf, a[1] ? a[1] : 8, 0, 0, 0, 0);
+    }
+    case NR_ppoll: {
+        unsigned long setbuf = 0;
+        long mask = a[3];
+        if (mask) {
+            setbuf = strip_sigsys_mask(*(const unsigned long *)mask);
+            mask = (long)&setbuf;
+        }
+        return raw6(NR_ppoll, a[0], a[1], a[2], mask, a[4] ? a[4] : 8, 0);
+    }
+    case NR_epoll_pwait: {
+        unsigned long setbuf = 0;
+        long mask = a[4];
+        if (mask) {
+            setbuf = strip_sigsys_mask(*(const unsigned long *)mask);
+            mask = (long)&setbuf;
+        }
+        return raw6(NR_epoll_pwait, a[0], a[1], a[2], a[3], mask, a[5] ? a[5] : 8);
+    }
+    case NR_epoll_pwait2: {
+        unsigned long setbuf = 0;
+        long mask = a[4];
+        if (mask) {
+            setbuf = strip_sigsys_mask(*(const unsigned long *)mask);
+            mask = (long)&setbuf;
+        }
+        return raw6(NR_epoll_pwait2, a[0], a[1], a[2], a[3], mask, a[5] ? a[5] : 8);
+    }
+    case NR_pselect6: {
+        unsigned long setbuf = 0;
+        long pack = a[5];
+        unsigned long local[2];
+        if (pack) {
+            const unsigned long *in = (const unsigned long *)pack;
+            if (in[0]) {
+                setbuf = strip_sigsys_mask(*(const unsigned long *)in[0]);
+                local[0] = (unsigned long)&setbuf;
+                local[1] = in[1] ? in[1] : 8;
+                pack = (long)local;
+            }
+        }
+        return raw6(NR_pselect6, a[0], a[1], a[2], a[3], a[4], pack);
+    }
+    case NR_clone: {
+        unblock_sigsys();
+        g_clone_stack = (unsigned long)a[1];
+#if defined(__x86_64__)
+        return fd_raw_clone(a[0], a[1], a[2], a[4], a[3]);
+#else
+        return fd_raw_clone(a[0], a[1], a[2], a[3], a[4]);
+#endif
+    }
+    case NR_clone3: {
+        const uint64_t *ca = (const uint64_t *)a[0];
+        if (!ca) return -EINVAL;
+        unblock_sigsys();
+        unsigned long stack = (unsigned long)ca[5];
+        unsigned long stack_size = (unsigned long)ca[6];
+        g_clone_stack = stack ? stack + stack_size : 0;
+#if defined(__x86_64__)
+        return fd_raw_clone((long)ca[0], (long)g_clone_stack, (long)ca[3], (long)ca[2], (long)ca[7]);
+#else
+        return fd_raw_clone((long)ca[0], (long)g_clone_stack, (long)ca[3], (long)ca[7], (long)ca[2]);
+#endif
+    }
+    case NR_getxattr:
+    case NR_lgetxattr: {
+        const char *name = (const char *)a[1];
+        if (name && !strcmp(name, "security.selinux")) {
+            const char *ctx = "u:r:servicemanager:s0";
+            int n = 22;
+            if (!a[2] || a[3] == 0) return n;
+            if (a[3] < n) return -ERANGE;
+            memcpy((void *)a[2], ctx, (size_t)n);
+            return n;
+        }
+        return raw6(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
     }
     case NR_execve: {
         const char *path = (const char *)a[0];
@@ -626,6 +924,16 @@ static const char *syscall_name(long nr) {
     case NR_geteuid: return "geteuid";
     case NR_getgid: return "getgid";
     case NR_getegid: return "getegid";
+    case NR_faccessat: return "faccessat";
+    case NR_readlinkat: return "readlinkat";
+    case NR_newfstatat: return "newfstatat";
+    case NR_clone: return "clone";
+    case NR_clone3: return "clone3";
+    case NR_ppoll: return "ppoll";
+    case NR_pselect6: return "pselect6";
+    case NR_epoll_pwait: return "epoll_pwait";
+    case NR_getxattr: return "getxattr";
+    case NR_lgetxattr: return "lgetxattr";
     default: return "syscall";
     }
 }
@@ -633,20 +941,14 @@ static const char *syscall_name(long nr) {
 static void log_sigsys(siginfo_t *info, long nr, long *a, int handled) {
     char line[384];
     int n = snprintf(line, sizeof(line),
-                     "SIGSYS nr=%ld name=%s arch=0x%x handled=%d args=%lx,%lx,%lx,%lx,%lx,%lx\n",
+                     "SIGSYS pid=%ld nr=%ld name=%s arch=0x%x handled=%d args=%lx,%lx,%lx,%lx,%lx,%lx\n",
+                     raw6(NR_getpid, 0, 0, 0, 0, 0, 0),
                      nr, syscall_name(nr), info ? (unsigned)info->si_arch : 0, handled,
                      (unsigned long)a[0], (unsigned long)a[1], (unsigned long)a[2],
                      (unsigned long)a[3], (unsigned long)a[4], (unsigned long)a[5]);
     if (n < 0) return;
-    if (n > (int)sizeof(line)) n = (int)sizeof(line);
-    raw6(NR_write, 2, (long)line, n, 0, 0, 0);
-    char path[640];
-    snprintf(path, sizeof(path), "%s/fly/sigsys.log", g_root);
-    long fd = raw6(NR_openat, AT_FDCWD, (long)path, O_CREAT | O_APPEND | O_WRONLY, 0644, 0, 0);
-    if (fd >= 0) {
-        raw6(NR_write, fd, (long)line, n, 0, 0, 0);
-        raw6(NR_close, fd, 0, 0, 0, 0, 0);
-    }
+    if (n > (int)sizeof(line) - 1) n = (int)sizeof(line) - 1;
+    log_line(line, n);
 }
 
 static int syscall_handled(long nr) {
@@ -667,7 +969,9 @@ static int syscall_handled(long nr) {
     case NR_ioprio_set: case NR_sched_setscheduler: case NR_setpriority:
     case NR_quotactl: case NR_acct: case NR_syslog: case NR_adjtimex:
     case NR_clock_settime: case NR_clock_adjtime: case NR_settimeofday:
-    case NR_rt_sigaction: case NR_rt_sigprocmask:
+    case NR_rt_sigaction: case NR_rt_sigprocmask: case NR_rt_sigsuspend:
+    case NR_ppoll: case NR_pselect6: case NR_epoll_pwait: case NR_epoll_pwait2:
+    case NR_clone: case NR_clone3: case NR_getxattr: case NR_lgetxattr:
 #ifdef NR_open
     case NR_open:
 #endif
@@ -693,8 +997,37 @@ static void chain_guest_sigsys(int sig, siginfo_t *info, void *uctx) {
     }
 }
 
+static void save_guest_regs(ucontext_t *uc) {
+#if defined(__aarch64__)
+    for (int i = 0; i < 31; i++) g_saved.r[i] = uc->uc_mcontext.regs[i];
+    g_saved.sp = uc->uc_mcontext.sp;
+    g_saved.pc = uc->uc_mcontext.pc;
+#elif defined(__x86_64__)
+    /* r0..r15 store the gregset slots we restore in the clone child. */
+    for (int i = 0; i < 16; i++) g_saved.r[i] = (uint64_t)uc->uc_mcontext.gregs[i];
+    g_saved.sp = (uint64_t)uc->uc_mcontext.gregs[REG_RSP];
+    g_saved.pc = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+#endif
+}
+
+static void postmortem(int sig, siginfo_t *info, void *uctx) {
+    (void)info; (void)uctx;
+    char line[80];
+    int n = snprintf(line, sizeof(line), "postmortem signal %d\n", sig);
+    if (n > 0) log_line(line, n);
+    raw6(NR_rt_sigaction, sig, 0, 0, 8, 0, 0);
+    raw6(NR_kill, raw6(NR_getpid, 0, 0, 0, 0, 0, 0), sig, 0, 0, 0, 0);
+}
+
+static void on_exit_log(void) {
+    log_text("atexit\n");
+}
+
 static void on_sigsys(int sig, siginfo_t *info, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
+    fd_install_altstack();
+    unblock_sigsys();
+    save_guest_regs(uc);
     long args[6];
 #if defined(__aarch64__)
     long nr = (long)uc->uc_mcontext.regs[8];
@@ -728,6 +1061,7 @@ static void on_sigsys(int sig, siginfo_t *info, void *uctx) {
 void fd_reinstall_sigsys(void) {
     /* libc sigaction, not a raw syscall: the saved action carries the restorer.
      * The flag lets this one install through our own rt_sigaction trap. */
+    fd_install_altstack();
     g_sigsys_reinstall = 1;
     sigaction(SIGSYS, &g_sigsys_act, NULL);
     g_sigsys_reinstall = 0;
@@ -738,10 +1072,22 @@ void fd_reinstall_sigsys(void) {
 }
 
 static int install_seccomp(void) {
+    open_logfd();
+    fd_install_altstack();
+    atexit(on_exit_log);
+    struct sigaction fatal;
+    memset(&fatal, 0, sizeof(fatal));
+    fatal.sa_sigaction = postmortem;
+    fatal.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(SIGSEGV, &fatal, NULL);
+    sigaction(SIGABRT, &fatal, NULL);
+    sigaction(SIGBUS, &fatal, NULL);
+    sigaction(SIGILL, &fatal, NULL);
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = on_sigsys;
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
     if (sigaction(SIGSYS, &sa, NULL)) return -1;
     g_sigsys_act = sa;
     sigset_t unblock;
@@ -760,7 +1106,9 @@ static int install_seccomp(void) {
         NR_mknodat, NR_ioprio_set, NR_sched_setscheduler, NR_setpriority, NR_quotactl,
         NR_acct, NR_syslog, NR_adjtimex, NR_clock_settime, NR_clock_adjtime, NR_settimeofday,
         NR_add_key, NR_request_key, NR_finit_module, NR_bpf,
-        NR_rt_sigaction, NR_rt_sigprocmask,
+        NR_rt_sigaction, NR_rt_sigprocmask, NR_rt_sigsuspend,
+        NR_ppoll, NR_pselect6, NR_epoll_pwait, NR_epoll_pwait2,
+        NR_getxattr, NR_lgetxattr,
 #ifdef NR_open
         NR_open,
 #endif
@@ -950,6 +1298,17 @@ static int run_probe(const char *root) {
     return 0;
 }
 
+static void *selftest_thread(void *arg) {
+    (void)arg;
+    unsigned long full = ~0ul;
+    syscall(NR_rt_sigprocmask, SIG_SETMASK, &full, 0, 8);
+    if (syscall(NR_setuid, 0) != 0) {
+        fprintf(stderr, "thread SIGSYS failed\n");
+        _exit(1);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: fd_rt ROOT PROGRAM [args...]\n");
@@ -989,6 +1348,11 @@ int main(int argc, char **argv) {
         fd_reinstall_sigsys();
         if (syscall(NR_setgid, 0) != 0) { fprintf(stderr, "handler was replaced\n"); return 1; }
         if (syscall(NR_swapon, 0, 0) != 0) { fprintf(stderr, "swapon not emulated\n"); return 1; }
+        unsigned long full = ~0ul;
+        syscall(NR_rt_sigprocmask, SIG_SETMASK, &full, 0, 8);
+        if (syscall(NR_getuid, 0) != 0) { fprintf(stderr, "SIGSYS stayed masked\n"); return 1; }
+        pthread_t th;
+        if (pthread_create(&th, NULL, selftest_thread, NULL) == 0) pthread_join(th, NULL);
         fprintf(stderr, "selftest ok\n");
         return 0;
     }

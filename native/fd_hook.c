@@ -67,6 +67,11 @@ int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
         if (old) real_sigaction(SIGSYS, NULL, old);
         return 0;
     }
+    if (act) {
+        struct sigaction copy = *act;
+        sigdelset(&copy.sa_mask, SIGSYS);
+        return real_sigaction(sig, &copy, old);
+    }
     return real_sigaction(sig, act, old);
 }
 
