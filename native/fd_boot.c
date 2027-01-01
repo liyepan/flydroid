@@ -388,17 +388,16 @@ static int log_cannot_link_default(const char *root, const char *log_name) {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     char buf[512];
-    int link = 0, ns = 0;
+    int link = 0;
     while (fgets(buf, sizeof(buf), f)) {
         if (strstr(buf, "CANNOT LINK")) link = 1;
-        if (strstr(buf, "namespace (default)")) ns = 1;
     }
     fclose(f);
-    return link && ns;
+    return link;
 }
 
 static void build_ld_library_path(const char *root, char *out, size_t n) {
-    snprintf(out, n, "/system/lib64:/system_ext/lib64:/product/lib64:/vendor/lib64:/odm/lib64");
+    snprintf(out, n, "/system/lib64:/system_ext/lib64:/product/lib64:/vendor/lib64:/odm/lib64:/apex/com.android.art/lib64");
     char apex[1024];
     snprintf(apex, sizeof(apex), "%s/apex", root);
     DIR *d = opendir(apex);
@@ -445,8 +444,8 @@ static void append_file_diag(const char *root, const char *log_name) {
     while (fgets(buf, sizeof(buf), f)) {
         char *nl = strchr(buf, '\n');
         if (nl) *nl = 0;
-        if (n < 40 || strstr(buf, "CANNOT LINK") || strstr(buf, "Using config section")
-            || strstr(buf, "using default configuration") || strstr(buf, "ld.config")) {
+        if (n < 40 || strstr(buf, "CANNOT LINK") || strstr(buf, "Linking executable")
+            || strstr(buf, "Using config section") || strstr(buf, "using default configuration")) {
             char row[560];
             snprintf(row, sizeof(row), "  %s", buf);
             diag(root, row);
@@ -457,6 +456,33 @@ static void append_file_diag(const char *root, const char *log_name) {
     char sum[80];
     snprintf(sum, sizeof(sum), "linker-list lines %d", n);
     diag(root, sum);
+}
+
+static void cap_log(const char *root, const char *log_name, size_t keep) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/fly/%s", root, log_name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END)) { fclose(f); return; }
+    long sz = ftell(f);
+    if (sz < 0 || (size_t)sz <= keep) { fclose(f); return; }
+    size_t half = keep / 2;
+    char *head = malloc(half);
+    char *tail = malloc(half);
+    if (!head || !tail) { free(head); free(tail); fclose(f); return; }
+    rewind(f);
+    size_t hn = fread(head, 1, half, f);
+    fseek(f, sz - (long)half, SEEK_SET);
+    size_t tn = fread(tail, 1, half, f);
+    fclose(f);
+    f = fopen(path, "wb");
+    if (!f) { free(head); free(tail); return; }
+    fwrite(head, 1, hn, f);
+    fputs("\n... truncated ...\n", f);
+    fwrite(tail, 1, tn, f);
+    fclose(f);
+    free(head);
+    free(tail);
 }
 
 static pid_t retry_ld_path(const char *runtime, const char *root, char **gargv, const char *log_name, int sockfd, const char *ldpath) {
@@ -701,6 +727,10 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         pid_t props = spawn_argv(runtime_path, root, pargs, "props.log", -1);
         usleep(150000);
         report_child(root, "property-service", props, "props.log", 200);
+        setenv("FLYDROID_PROPS_PID", "1", 0);
+        char pp[32];
+        snprintf(pp, sizeof(pp), "%d", (int)props);
+        setenv("FLYDROID_PROPS_PID", pp, 1);
     }
     if (guest_readable(root, "/system/bin/linker64") || guest_readable(root, "/apex/com.android.runtime/bin/linker64")) {
         const char *linker = guest_readable(root, "/system/bin/linker64")
@@ -711,6 +741,7 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
         pid_t lp = spawn_argv(runtime_path, root, largs, "linker-list.log", -1);
         report_child(root, "linker-list", lp, "linker-list.log", 8000);
         unsetenv("LD_DEBUG");
+        cap_log(root, "linker-list.log", 256 * 1024);
         append_file_diag(root, "linker-list.log");
     } else {
         diag(root, "linker64 missing; linker-list skipped");
@@ -782,6 +813,23 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
     diag(root, "qti composer skipped; virtual composer owns the display");
     char ldpath[4096];
     build_ld_library_path(root, ldpath, sizeof(ldpath));
+    {
+        char line[4200];
+        snprintf(line, sizeof(line), "LD_LIBRARY_PATH retry %s", ldpath);
+        diag(root, line);
+        const char *need[] = {
+            "/system_ext/lib64/libdisplayconfig.system.qti.so",
+            "/apex/com.android.art/lib64/libnativeloader.so",
+            NULL
+        };
+        for (int i = 0; need[i]; i++) {
+            char host[1280];
+            snprintf(host, sizeof(host), "%s%s", root, need[i]);
+            char msg[256];
+            snprintf(msg, sizeof(msg), "%s %s", need[i], access(host, R_OK) == 0 ? "present" : "missing");
+            diag(root, msg);
+        }
+    }
     const char *logs[] = {
         "hwservicemanager.log", "vndservicemanager.log", "allocator.log", "power.log"
     };
@@ -848,6 +896,26 @@ int fd_boot_guest(const char *root, const char *runtime_path, const char *allow,
             report_child(root, "zygote64", zp, "zygote.log", 1500);
         }
         if (zsock >= 0) close(zsock);
+    }
+
+    {
+        const char *pp = getenv("FLYDROID_PROPS_PID");
+        int pid = pp ? atoi(pp) : 0;
+        int alive = pid > 1 && kill(pid, 0) == 0;
+        if (!alive) {
+            char *pargs[] = { (char *)"--props", NULL };
+            pid_t props = spawn_argv(runtime_path, root, pargs, "props.log", -1);
+            usleep(150000);
+            report_child(root, "property-service", props, "props.log", 200);
+        } else {
+            char line[80];
+            snprintf(line, sizeof(line), "property-service pid %d still running", pid);
+            diag(root, line);
+            char svc[1024];
+            snprintf(svc, sizeof(svc), "%s/fly/services.txt", root);
+            int sfd = open(svc, O_CREAT | O_APPEND | O_WRONLY, 0644);
+            if (sfd >= 0) { dprintf(sfd, "%s\n", line); close(sfd); }
+        }
     }
 
     set_status(root, "boot diagnostics written");

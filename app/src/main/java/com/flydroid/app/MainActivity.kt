@@ -559,11 +559,23 @@ private fun completeLines(text: String): String {
     return if (text.endsWith("\n")) text else text.substringBeforeLast('\n', "")
 }
 
+private fun clipLog(text: String, limit: Int): String {
+    if (text.length <= limit) return text
+    val half = (limit / 2).coerceAtLeast(1)
+    return text.take(half) + "\n... truncated ...\n" + text.takeLast(half)
+}
+
 private fun snapshotLogs(root: File, uiLog: String): String {
+    val budget = 1_000_000
     val out = StringBuilder()
-    out.append(uiLog).append('\n')
+    out.append(clipLog(uiLog, 80_000)).append('\n')
+    val services = File(root, "fly/services.txt")
+    if (services.isFile) {
+        out.append("\n--- fly/services.txt ---\n")
+        out.append(completeLines(services.readText())).append('\n')
+    }
     val names = listOf(
-        "fly/services.txt", "fly/diag.log", "fly/boot.log",
+        "fly/diag.log", "fly/boot.log",
         "fly/linker-list.log", "fly/linkerconfig.log", "fly/linkerconfig-open.log",
         "fly/props.log", "fly/servicemanager.log", "fly/hwservicemanager.log",
         "fly/vndservicemanager.log", "fly/power.log", "fly/surfaceflinger.log", "fly/zygote.log",
@@ -573,22 +585,40 @@ private fun snapshotLogs(root: File, uiLog: String): String {
     for (name in names) {
         val file = File(root, name)
         if (!file.isFile) continue
+        val remain = budget - out.length
+        if (remain < 2000) break
         out.append("\n--- ").append(name).append(" ---\n")
-        val body = completeLines(file.readText())
-        val filtered = if (sigsysOn) body
-        else body.lineSequence().filter { !it.contains("SIGSYS") }.joinToString("\n")
-        out.append(filtered).append('\n')
+        val raw = if (file.length() > 400_000) {
+            file.inputStream().use { ins ->
+                val head = ByteArray(120_000)
+                val hn = ins.read(head)
+                val tail = ByteArray(120_000)
+                val skip = (file.length() - 120_000).coerceAtLeast(0)
+                java.io.RandomAccessFile(file, "r").use { raf ->
+                    raf.seek(skip)
+                    val tn = raf.read(tail)
+                    String(head, 0, hn.coerceAtLeast(0)) + "\n... truncated ...\n" +
+                        String(tail, 0, tn.coerceAtLeast(0))
+                }
+            }
+        } else completeLines(file.readText())
+        val filtered = if (sigsysOn) raw
+        else raw.lineSequence().filter { !it.contains("SIGSYS") }.joinToString("\n")
+        out.append(clipLog(filtered, remain.coerceAtMost(180_000))).append('\n')
     }
     if (sigsysOn) {
         val file = File(root, "fly/sigsys.log")
         if (file.isFile) {
             out.append("\n--- fly/sigsys.log ---\n")
-            val lines = completeLines(file.readText()).lineSequence().toList()
+            val lines = completeLines(if (file.length() > 200_000) file.readText().takeLast(200_000) else file.readText())
+                .lineSequence().toList()
             out.append(lines.takeLast(200).joinToString("\n")).append('\n')
         }
     }
-    File(root, "fly/sigsys.snap").writeText(completeLines(File(root, "fly/sigsys.log").takeIf { it.isFile }?.readText() ?: "") + "\n")
-    return out.toString()
+    File(root, "fly/sigsys.snap").writeText("")
+    val text = out.toString()
+    return if (text.length <= budget) text
+    else text.take(budget / 2) + "\n... truncated ...\n" + text.takeLast(budget / 2)
 }
 
 private fun bitmapRgba(bmp: Bitmap): ByteArray {

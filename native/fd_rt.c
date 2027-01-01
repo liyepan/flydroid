@@ -34,6 +34,7 @@
 #define NR_ioctl 29
 #define NR_mmap 222
 #define NR_munmap 215
+#define NR_mprotect 226
 #define NR_execve 221
 #define NR_getuid 174
 #define NR_geteuid 175
@@ -117,6 +118,7 @@
 #define NR_ioctl 16
 #define NR_mmap 9
 #define NR_munmap 11
+#define NR_mprotect 10
 #define NR_execve 59
 #define NR_getuid 102
 #define NR_geteuid 107
@@ -809,6 +811,39 @@ static long handle_open_path(int dirfd, const char *path, int flags, int mode) {
     return rc;
 }
 
+static int fd_guest_file(int fd) {
+    char link[64], target[512];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    long n = raw6(NR_readlinkat, AT_FDCWD, (long)link, (long)target, (long)sizeof(target) - 1, 0, 0);
+    if (n <= 0) return 0;
+    target[n] = 0;
+    char alt[512];
+    alt_root(alt, sizeof(alt));
+    return path_prefix(target, g_root) || (alt[0] && path_prefix(target, alt));
+}
+
+static long mmap_guest_private(long *a) {
+    size_t len = (size_t)a[1];
+    int prot = (int)a[2];
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    if ((int)a[3] & MAP_FIXED) flags |= MAP_FIXED;
+    long m = raw6(NR_mmap, a[0], (long)len, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (m < 0 && m > -4096) return m;
+    size_t got = 0;
+    off_t off = (off_t)a[5];
+    while (got < len) {
+        long n = raw6(NR_pread64, a[4], m + (long)got, (long)(len - got), (long)(off + (off_t)got), 0, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    int want = prot ? prot : PROT_NONE;
+    if (raw6(NR_mprotect, m, (long)len, want, 0, 0, 0)) {
+        raw6(NR_munmap, m, (long)len, 0, 0, 0, 0);
+        return -EACCES;
+    }
+    return m;
+}
+
 static long dispatch(long nr, long *a) {
     char real[1024];
     switch (nr) {
@@ -941,7 +976,16 @@ static long dispatch(long nr, long *a) {
             void *m = fd_binder_mmap(fd, (unsigned long)a[1]);
             return m == MAP_FAILED ? -ENOMEM : (long)m;
         }
-        return raw6(NR_mmap, a[0], a[1], a[2], a[3], a[4], a[5]);
+        /* App data cannot be mapped executable. Guest linker64 loads the
+         * executable itself, so private guest-file maps are copied anonymously. */
+        if (fd >= 0 && !((int)a[3] & MAP_SHARED) && fd_guest_file(fd)) {
+            return mmap_guest_private(a);
+        }
+        long rc = raw6(NR_mmap, a[0], a[1], a[2], a[3], a[4], a[5]);
+        if (fd >= 0 && (rc < 0 && rc > -4096) && ((int)a[2] & PROT_EXEC)) {
+            return mmap_guest_private(a);
+        }
+        return rc;
     }
     case NR_close:
         if ((int)a[0] == g_logfd) return 0;
@@ -1689,6 +1733,11 @@ int main(int argc, char **argv) {
     }
     uint64_t entry = prog_elf.entry;
     uint64_t at_base = 0;
+    uint64_t at_phdr = prog_elf.phdr;
+    uint64_t at_phnum = prog_elf.phnum;
+    char linker_guest[256];
+    linker_guest[0] = 0;
+    int linker_direct = 0;
     if (prog_elf.interp[0]) {
         char ip[1024];
         guest_path(prog_elf.interp, ip, sizeof(ip));
@@ -1697,19 +1746,36 @@ int main(int argc, char **argv) {
             fprintf(stderr, "fd_rt: cannot load interpreter %s\n", ip);
             return 127;
         }
+        /* Direct linker64 mode: AT_ENTRY is the linker's own entry, so bionic
+         * loads argv[1] as the executable. AT_PHDR describes the linker. */
         entry = interp_elf.entry;
-        at_base = interp_elf.base;
+        at_base = 0;
+        at_phdr = interp_elf.phdr;
+        at_phnum = interp_elf.phnum;
+        snprintf(linker_guest, sizeof(linker_guest), "%s", prog_elf.interp);
+        linker_direct = 1;
+        fprintf(stderr, "fd_rt: linker64 loads %s\n", g_exe);
+    } else if (strstr(g_exe, "linker64")) {
+        linker_direct = 1;
+        fprintf(stderr, "fd_rt: linker64 direct %s\n", g_exe);
     }
 
     int gargc = argc - 2;
-    if (gargc > 60) gargc = 60;
+    if (gargc > 58) gargc = 58;
     size_t stack_size = 2 << 20;
     uint8_t *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (stack == MAP_FAILED) return 127;
     uint8_t *sp = stack + stack_size;
     char *gargv[64];
-    gargv[0] = g_exe[0] ? g_exe : argv[2];
-    for (int i = 1; i < gargc; i++) gargv[i] = argv[i + 2];
+    if (linker_direct && prog_elf.interp[0]) {
+        gargv[0] = linker_guest;
+        gargv[1] = g_exe[0] ? g_exe : argv[2];
+        for (int i = 1; i < gargc; i++) gargv[i + 1] = argv[i + 2];
+        gargc += 1;
+    } else {
+        gargv[0] = g_exe[0] ? g_exe : argv[2];
+        for (int i = 1; i < gargc; i++) gargv[i] = argv[i + 2];
+    }
     uint64_t argv_ptr[64];
     for (int i = gargc - 1; i >= 0; i--) {
         size_t len = strlen(gargv[i]) + 1;
@@ -1770,13 +1836,13 @@ int main(int argc, char **argv) {
     sp = (uint8_t *)((uintptr_t)sp & ~0xfull);
 
     uint64_t aux[] = {
-        3, prog_elf.phdr,
+        3, at_phdr,
         4, 56,
-        5, prog_elf.phnum,
+        5, at_phnum,
         6, 4096,
         7, at_base,
         8, 0,
-        9, prog_elf.entry,
+        9, entry,
         11, 0,
         12, 0,
         13, 0,
